@@ -1,0 +1,205 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:06:00.000Z
+title: resourceVersion과 낙관적 동시성, 409 Conflict와 watch의 410 Gone
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - concurrency
+  - api
+  - watch
+description: resourceVersion 하나로 쓰기 충돌(409)을 막고 watch를 이어 붙이는 원리와, 이력이 사라질 때 나는 410 Gone의 처리 방식을 정리한다.
+---
+
+## 개요
+
+쿠버네티스에서는 컨트롤러, kubelet, kubectl, 사용자가 같은 오브젝트를 동시에 고친다. 그런데 API 서버는 오브젝트마다 락을 잡고 기다리지 않는다. 대신 모든 오브젝트에 붙은 `metadata.resourceVersion`이라는 값 하나로 두 가지를 해결한다. 하나는 "내가 읽은 뒤 누가 먼저 고쳤는가"를 알아내는 쓰기 충돌 감지이고, 다른 하나는 "어디까지 봤는가"를 가리키는 변경 스트림(watch)의 재개 지점이다.
+
+이 글은 이 값이 무엇이고, 409 Conflict와 410 Gone이 각각 어떤 상황에서 나며, 클라이언트가 둘을 왜 오류가 아니라 정상 흐름으로 다뤄야 하는지 설명한다. API 서버가 요청을 받아 저장하기까지의 큰 그림은 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)와 [kube-apiserver 요청 처리](/posts/dev/kubernetes/apiserver-request-flow/)를 먼저 읽으면 편하다. 실습 명령은 그 글에서 만든 kind 클러스터를 전제로 한다.
+
+이 글의 줄거리를 한 장으로 줄이면 다음과 같다.
+
+```mermaid
+flowchart LR
+  A[GET으로 읽기 rv=100] --> B[수정 후 PUT rv=100]
+  B -->|현재 rv와 같음| C[200 OK, rv 전진]
+  B -->|현재 rv와 다름| D[409 Conflict]
+  D --> A
+  A --> E[LIST 후 WATCH rv=N]
+  E -->|이력 있음| F[이벤트 수신]
+  E -->|이력 없음| G[410 Gone]
+  G --> A
+```
+
+## 1. 락 대신 버전 비교를 쓰는 이유
+
+여러 주체가 같은 데이터를 고치면 "읽고 -> 계산하고 -> 쓰는" 사이에 다른 쓰기가 끼어들어 한쪽 변경이 사라진다. 이것이 갱신 손실(lost update)이다. 막는 방법은 크게 둘이다.
+
+핵심 아이디어는 한 문장이다. 쿠버네티스는 충돌을 미리 막지 않고, 쓰는 순간에 "내가 읽은 버전이 아직 최신인가"만 확인해 틀리면 거절한다. 이것을 낙관적 동시성 제어(optimistic concurrency control)라 한다.
+
+| 방식 | 얻는 것 | 잃는 것 |
+|---|---|---|
+| 낙관적 동시성(버전 비교) | 서버가 락을 안 잡는다. 확장성이 좋고 데드락이 없다 | 경합이 높으면 409 재시도가 늘고, 클라이언트에 재시도 로직이 필수다 |
+| 비관적 락(분산 락) | 충돌 없이 순서가 보장된다 | 락 보유자가 죽으면 lease 만료까지 대기하고, 중앙이 병목이 된다 |
+
+수천 개의 컨트롤러가 붙는 구조에서는 서버가 락 상태를 들고 기다리는 쪽이 훨씬 비싸다. 그래서 비용을 클라이언트의 재시도로 넘긴다. 이 방식은 CPU의 CAS(compare-and-swap) 명령과 같은 모양이다. "읽은 값이 아직 유효할 때만 쓴다"는 점이 같고, 그 원리는 [CAS와 락 프리, ABA 문제](/posts/cs/architecture/cas-lock-free-aba/)에서 자세히 다룬다.
+
+## 2. resourceVersion은 무엇인가
+
+`resourceVersion`은 "이 오브젝트가 마지막으로 바뀐 시점"을 가리키는 문자열이다. 공식 문서도 `metadata.resourceVersion`을 "그 인스턴스가 마지막으로 수정된 리소스 버전"으로 설명한다. 목록(list) 응답에도 같은 필드가 있는데, 이쪽은 "그 목록이 만들어진 시점"을 뜻한다.
+
+원문 기준으로 현재 구현에서 이 값은 etcd의 revision(오브젝트의 `mod_revision`)에서 온다. etcd revision은 클러스터 전체에서 쓰기마다 하나씩 올라가는 전역 카운터다. 그래서 다음과 같은 일이 생긴다.
+
+```
+etcd global revision:  3187    3188    3189    3190    3191
+                         |       |       |       |       |
+write:                cm/demo  Lease   Event  cm/demo   Pod
+                      rv=3187                 rv=3190
+
+cm/demo changed at 3187, then again at 3190.
+Between them other objects moved the counter, so rv jumps by 3, not by 1.
+```
+
+그림에서 보듯 같은 오브젝트를 두 번 고쳐도 값은 +1이 아니라 건너뛴다. 그래서 "몇 번 고쳤는가"를 이 값으로 셀 수는 없다.
+
+이 값을 크기로 비교해도 되는지는 버전에 따라 답이 바뀌었다. 원래 이 값은 불투명한 문자열로 다루는 것이 원칙이었다. 클라이언트는 같은지만 보고, 받은 그대로 되돌려 보내라는 뜻이다. 저장소 구현을 API 계약에서 떼어 놓기 위한 설계다.
+
+그런데 현재 공식 문서는 쿠버네티스 1.35부터 기본 API 오브젝트와 커스텀 리소스의 `resourceVersion`이 단조 증가 정수로 순서 비교가 가능해야 한다는 것을 적합성(conformance) 요건에 넣었다고 적는다. 조건은 두 값이 같은 API 그룹, 같은 리소스 타입에서 왔고 둘 다 십진수로 파싱되는 경우다.
+
+예를 들어 Deployment 두 개의 값은 비교할 수 있지만 Pod와 Deployment의 값은 비교할 수 없다. 확장 API 서버가 주는 리소스는 값이 숫자가 아닐 수 있으므로 같음 비교만 믿어야 한다. 논리적으로는 Raft로 합의된 로그의 전역 순서를 따르므로 단조 증가하는 논리 시계(logical clock)로 볼 수 있다. 이 관점은 [물리 시계와 논리 시계](/posts/cs/distributed/logical-clocks/)와 이어진다.
+
+## 3. 쓰기: 낡은 버전으로 PUT하면 409
+
+PUT(update) 요청에는 클라이언트가 읽었던 `resourceVersion`을 담는다. API 서버는 저장 단계에서 "현재 저장된 버전과 요청의 버전이 같을 때만" etcd 트랜잭션을 성공시킨다. 다르면 409 Conflict다. 공식 문서도 stale한 `resourceVersion`을 보내면 409를 돌려준다고 적는다.
+
+```mermaid
+sequenceDiagram
+  participant A as 컨트롤러 A
+  participant S as kube-apiserver
+  participant B as 컨트롤러 B
+  A->>S: GET cm/demo
+  S-->>A: rv=100, data=v1
+  B->>S: GET cm/demo
+  S-->>B: rv=100, data=v1
+  A->>S: PUT rv=100, data=v2
+  S-->>A: 200 OK, rv=101
+  B->>S: PUT rv=100, data=v3
+  S-->>B: 409 Conflict, 현재 rv=101
+  B->>S: GET cm/demo
+  S-->>B: rv=101, data=v2
+```
+
+같은 100을 읽은 두 클라이언트 중 먼저 쓴 쪽만 성공한다. 늦은 쪽은 409를 받고 최신본을 다시 읽어 자기 변경을 재적용한 뒤 다시 쓴다(client-go의 `retry.RetryOnConflict`가 이 패턴이다). 이 거절 덕분에 B가 A의 변경을 모르고 덮어쓰는 일이 없다.
+
+직접 확인해 보자. 낡은 YAML을 저장해 두고, 오브젝트를 한 번 고친 뒤 그 YAML로 replace를 한다.
+
+```bash
+kubectl create configmap demo --from-literal=k=v1
+kubectl get configmap demo -o yaml > /tmp/demo-old.yaml
+kubectl patch configmap demo --type merge -p '{"data":{"k":"v2"}}'
+kubectl replace -f /tmp/demo-old.yaml
+```
+
+마지막 명령이 `Error from server (Conflict): Operation cannot be fulfilled on configmaps "demo": the object has been modified; please apply your changes to the latest version and try again`로 실패한다. 저장해 둔 파일에 옛 rv가 들어 있기 때문이다.
+
+같은 상황에서 `patch`는 성공한다. PATCH는 서버가 최신본에 변경을 얹기 때문에 클라이언트가 rv를 들고 있을 필요가 없다. 같은 필드를 두고 다투지 않는 한 PATCH가 재시도를 줄여 주고, 필드 단위로 소유권을 나누는 방식은 [Server-Side Apply와 managedFields](/posts/dev/kubernetes/server-side-apply-managed-fields/)에서 다룬다.
+
+반대로 두 컨트롤러가 같은 필드를 서로 되돌리면 409와 갱신이 끝없이 반복된다. 로그에 "the object has been modified"가 계속 보인다면 재시도 코드를 늘리기 전에 누가 그 필드를 소유해야 하는지부터 정리해야 한다.
+
+## 4. 읽기: list가 어디서 답하는가
+
+읽기에서도 `resourceVersion`은 "얼마나 신선해야 하는가"를 고르는 손잡이다. 공식 문서의 get과 list 규칙은 다음과 같이 정리된다.
+
+| 요청의 resourceVersion | 의미 | 특징 |
+|---|---|---|
+| 비움 | Most Recent. 가장 최신이고 일관된 데이터 | 가장 비싸다. 원래 etcd quorum read 의미다 |
+| `"0"` | Any. 아무 버전이나 | 항상 watch cache(API 서버 메모리)에서 답한다. 오래된 데이터일 수 있다 |
+| 0이 아닌 값 | Not older than. 그 값 이상 | 캐시로도 답할 수 있다. list에 `limit`을 함께 주면 Exact(정확히 그 버전)로 해석된다 |
+
+문서에는 etcd v3.4.31 이상 또는 v3.5.13 이상에서 v1.37은 Most Recent 읽기도 watch cache에서 처리한다고 적혀 있다. 그래도 의미는 일관된 읽기로 유지되고, 비용만 줄어든다. 정리하면 대규모 클러스터에서는 대부분의 list가 etcd까지 가지 않도록 설계되어 있다. 신선도를 포기하는 대신 etcd 부하를 줄이는 거래다. 첫 동기화에는 `"0"`이 흔히 쓰이고, 쓰기 직전에 반드시 최신이 필요한 경우에만 비움 쪽을 쓴다.
+
+## 5. watch: 마지막으로 본 지점부터 이어 붙이기
+
+폴링은 구현이 쉽지만 변경이 늦게 보이고 낭비가 크다. 그래서 컨트롤러는 먼저 list로 현재 상태와 그 시점의 rv를 받고, 그 rv부터 `watch=true&resourceVersion=N`으로 이어 붙인다. 서버는 N 이후의 변경만 `ADDED`, `MODIFIED`, `DELETED` 이벤트로 흘려보낸다. 연결이 끊기면 마지막으로 본 rv에서 다시 건다. 이것은 로그 기반 복제에서 "마지막으로 처리한 오프셋부터 다시 읽는" 구조와 같다.
+
+```mermaid
+flowchart TD
+  L[LIST rv=0 또는 최신] --> W[WATCH rv = list의 rv]
+  W --> E[이벤트 수신, 캐시 갱신, rv 전진]
+  E -->|단순 끊김| W
+  E -->|410 Gone, rv 만료| R[로컬 캐시 폐기]
+  R --> L
+```
+
+client-go의 Reflector가 하는 일을 의사코드로 줄이면 아래와 같다.
+
+```
+loop:
+  list = LIST(resourceVersion="0")        # 첫 동기화는 watch cache에서
+  cache.replace(list.items); rv = list.resourceVersion
+  loop:
+    w = WATCH(resourceVersion=rv, allowWatchBookmarks=true)
+    for ev in w:
+      if ev.type == ERROR and ev.code == 410: break to outer   # relist
+      cache.apply(ev); rv = ev.object.resourceVersion          # BOOKMARK도 rv만 전진
+    # 단순히 끊겼다면 같은 rv에서 WATCH를 다시 건다
+```
+
+BOOKMARK는 "이 rv까지의 변경은 모두 보냈다"는 표시만 담은 이벤트다. 필터가 걸린 watch에서는 내 관심 밖 변경 때문에 서버의 rv가 앞서가는데, 내가 아는 rv가 뒤처지면 재연결 때 이력 밖이 되어 410이 나기 쉽다. BOOKMARK가 그 격차를 줄여 준다. 다만 전송이 보장되지는 않는다.
+
+watch를 눈으로 확인하려면 `kubectl get --raw`로 API 경로를 직접 열어 스트림을 받은 다음, 다른 터미널에서 앞의 `patch` 명령으로 변경을 일으킨다.
+
+```bash
+kubectl get --raw "/api/v1/namespaces/default/configmaps?watch=1&allowWatchBookmarks=true&timeoutSeconds=60"
+```
+
+rv를 지정하지 않은 watch는 현재 상태를 먼저 `ADDED`로 보내고, 이후 `MODIFIED` 같은 변경을 한 줄씩 보낸다. 각 이벤트의 `resourceVersion`이 계속 앞으로 나아가는 것이 보인다.
+
+## 6. 이력이 사라지면: 410 Gone
+
+서버가 기억하는 변경 이력은 무한하지 않다. 공식 문서는 etcd 3를 쓰는 클러스터가 기본적으로 최근 5분의 변경을 보존한다고 적는다. 끊긴 지 오래된 클라이언트가 그보다 오래된 rv로 watch를 걸면 서버는 "이어 붙일 수 없다"는 뜻으로 410 Gone을 준다.
+
+```
+time ->   t-10min        t-5min          now
+              |             |             |
+history:  [ lost ........ ][ kept (default ~5 min) ]
+              ^                           ^
+        client last rv=1            server oldest rv ~ 3187
+        -> WATCH rv=1 -> 410 Gone (reason Expired)
+```
+
+클라이언트가 해야 할 일은 문서가 정해 둔 순서와 같다. 410을 인식하고, 로컬 캐시를 비우고, 새로 list한 뒤, 그때 받은 rv로 watch를 다시 시작한다. 같은 rv로 다시 watch하면 같은 410만 반복되고, 그 사이 놓친 변경 특히 DELETE를 알 방법이 없어 캐시가 틀어진다.
+
+일부러 일으켜 보려면 아주 오래된 rv로 watch를 건다.
+
+```bash
+kubectl get --raw "/api/v1/namespaces/default/configmaps?watch=1&resourceVersion=1&timeoutSeconds=5"
+```
+
+버전에 따라 형태가 다르지만 대개 HTTP 200 안에 `{"type":"ERROR", ... "message":"too old resource version: 1 (3187)","reason":"Expired","code":410}` 같은 ERROR 이벤트가 온다. 괄호 속 숫자는 서버가 기억하는 가장 오래된 지점 근처 값이다. 이 410은 HTTP 상태로도, 스트림 안의 ERROR 이벤트로도 올 수 있으므로 클라이언트는 둘 다 처리해야 한다. 원문은 이 불일치가 실제 버그로 추적된 사례로 [Red Hat Bugzilla 1334501](https://bugzilla.redhat.com/show_bug.cgi?id=1334501)(OpenShift 3.2, 3.2.1에서 동작을 통일)을 든다.
+
+여기서 중요한 구분이 있다. 409는 "내 쓰기가 최신 버전과 맞지 않았다"는 저장 단계의 CAS 실패이고, 410은 "내가 기억한 지점의 이력이 사라졌다"는 이력 compaction의 결과다. 앞의 것은 읽고 다시 쓰면 되고, 뒤의 것은 캐시를 버리고 처음부터 다시 동기화해야 한다. 이력이 어떻게 지워지는지는 [etcd의 revision과 compaction](/posts/dev/kubernetes/etcd-raft-revision-compaction/)에서 이어진다.
+
+## 7. 410이 일으키는 문제와 완화
+
+410은 정상 흐름이지만, 모두가 동시에 겪으면 문제가 된다.
+
+- relist 폭풍: API 서버 재시작, 네트워크 단절, compaction 뒤에 수천 개의 kubelet, 데몬셋, 오퍼레이터가 동시에 410을 받고 전체 list를 요청하면 API 서버의 CPU와 메모리, etcd가 순간적으로 포화된다. 공식 문서는 watch cache가 아직 초기화되지 않은 API 서버가 WATCH와 페이지네이션 없는 LIST 또는 필터링된 LIST에 429 Too Many Requests와 `Retry-After`를 돌려주고, 클라이언트가 지수 백오프로 응답하기를 기대한다고 적는다.
+- 페이지네이션 중 410: `limit`으로 쪼갠 list의 `continue` 토큰도 기본 5분 뒤 만료된다. 큰 목록을 느리게 소비하면 410이 나서 처음부터 다시 해야 한다.
+
+완화책은 이렇다. 컨트롤러를 한꺼번에 재시작하지 않고 시간을 분산한다. 첫 동기화는 `resourceVersion="0"` list로 캐시에서 받는다. `limit`으로 쪼개고 API Priority and Fairness로 동시성을 제한한다. 필요 없는 리소스를 통째로 감시하지 않고 셀렉터를 걸거나 메타데이터만 본다.
+
+마지막으로 거대한 list 응답이 API 서버 메모리를 한꺼번에 먹는 문제를 줄이기 위해, watch 요청에 `sendInitialEvents=true`를 주어 현재 상태를 `ADDED`로 흘려보내는 스트리밍 list가 있다. 끝에는 `k8s.io/initial-events-end` 주석이 달린 BOOKMARK가 온다. feature-gates 문서 기준으로 서버 쪽 `WatchList` 게이트는 v1.32에서 beta(기본 활성)로 승격되었다가 v1.33에서 잠시 기본 비활성이 되었고, v1.34부터 다시 기본 활성이다. 클라이언트 쪽 `WatchListClient`는 v1.35부터 beta 기본 활성이라고 feature-gates 문서에 나온다.
+
+## 결론
+
+`resourceVersion`은 "마지막으로 바뀐 시점"이라는 하나의 값으로 두 일을 한다. 쓰기에서는 비교 대상이 되어 낡은 쓰기를 409로 거절하고, 읽기와 watch에서는 위치 표시가 되어 어디서부터 이어 붙일지 정한다. 서버는 락 없이 확장하고, 대신 클라이언트가 재시도(409)와 재동기화(410)를 정상 흐름으로 구현한다.
+
+실무에서 기억할 점은 세 가지다. 값은 받은 그대로 되돌려 보내고 크기 비교는 같은 리소스 타입 안에서만 할 것, 409는 최신본을 다시 읽어 변경만 재적용할 것, 410은 캐시를 버리고 list부터 다시 시작할 것이다. 컨트롤러가 이벤트 하나를 놓쳐도 현재 상태만 다시 받으면 바른 곳으로 수렴하는 이유는 level-triggered 설계 때문이고, 그 내부는 컨트롤러 글에서 다룬다. 다음 글은 이 revision과 compaction의 근원인 [etcd: Raft 쓰기 경로, revision, compaction과 NOSPACE](/posts/dev/kubernetes/etcd-raft-revision-compaction/)다.
+
+## 출처
+
+- [Kubernetes API Concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/)
+- [Feature Gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/)
+- [Red Hat Bugzilla 1334501](https://bugzilla.redhat.com/show_bug.cgi?id=1334501)

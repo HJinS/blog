@@ -1,0 +1,239 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:29:00.000Z
+title: "Pod 간 통신 경로, CNI와 veth 그리고 VXLAN과 MTU"
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - cni
+  - vxlan
+  - mtu
+description: Pod IP가 붙는 과정부터 veth, 노드 라우팅, VXLAN 캡슐화까지 패킷이 지나는 길과 오버레이에서 MTU가 줄어드는 이유를 정리한다.
+---
+
+## 개요
+
+Service는 정상인데 특정 노드의 Pod로만 요청이 안 가거나, 작은 요청은 되는데 큰 응답만 멈추는 문제가 있다. Service의 DNAT가 끝나면 패킷은 결국 Pod IP에서 Pod IP로 흐르므로, 이 문제들은 모두 Pod 사이의 실제 경로를 알아야 풀린다. 이 글은 그 경로를 처음부터 끝까지 따라간다.
+
+전체 컴포넌트 지도는 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를 먼저 읽으면 편하다. kind 클러스터 준비도 그 글에 있다. 바로 앞 글 [Pod 볼륨이 노드 디렉터리가 되기까지](/posts/dev/kubernetes/kubelet-volume-manager/)가 Pod의 저장소를 붙이는 과정이었다면, 이 글은 네트워크를 붙이는 과정이다.
+
+Pod를 만드는 쪽 이야기는 [kubelet, CRI, containerd, runc](/posts/dev/kubernetes/kubelet-cri-containerd-runc/)에서 다뤘고, 이 글은 그 sandbox(Pod의 컨테이너들이 함께 쓰는 격리 환경, 네트워크 namespace를 하나 가진다) 생성 단계에서 네트워크가 붙는 부분을 확대한다. 클러스터 밖으로 나갈 때 일어나는 SNAT와 연결 추적은 [NAT와 conntrack](/posts/cs/network/nat-conntrack/)에서 다룬다.
+
+## 1. 네트워크 모델: Pod마다 IP, NAT 없는 통신
+
+Kubernetes 네트워크 모델은 요구만 정하고 구현은 정하지 않는다.
+
+| 요구 | 의미 |
+|---|---|
+| Pod마다 자기 IP | 컨테이너끼리 포트를 조율할 필요가 없다 |
+| `Pod <-> Pod`는 NAT 없이 통신 | 상대가 보는 내 주소가 내가 아는 내 주소와 같다 |
+| `노드 에이전트 <-> 그 노드의 Pod` | kubelet의 probe가 Pod에 닿는다 |
+
+Docker 기본 방식인 호스트 포트 매핑은 같은 노드에 같은 포트를 쓰는 컨테이너를 둘 수 없고, NAT 때문에 로그와 접근 제어에서 주소가 어긋난다. Pod당 IP로 정하면 Pod를 VM처럼 다룰 수 있다. 대가로 클러스터 규모의 IP 대역과, 그 대역을 라우팅할 방법이 필요하다. 그 방법이 CNI(Container Network Interface) 플러그인이다.
+
+```text
+Pod -> Pod        : NAT 없음. 출발지는 항상 Pod IP
+Pod -> 클러스터 밖 : 보통 노드 IP로 SNAT(masquerade)
+```
+
+## 2. Pod IP는 어디서 오는가: 노드마다 podCIDR
+
+IPAM(IP Address Management)은 IP 대역을 나눠 주고 할당 기록을 관리하는 일이다. kube-controller-manager의 노드 IPAM(`--allocate-node-cidrs=true`와 `--cluster-cidr`)이 클러스터 Pod 대역을 노드마다 잘라 `spec.podCIDR`로 준다. 플러그인에 따라 자체 IPAM을 쓰기도 한다(Calico IP 풀, 클라우드 VPC IP 등).
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,PODCIDR:.spec.podCIDR,INTERNAL_IP:.status.addresses[0].address
+```
+
+kind 기본 대역은 `10.244.0.0/16`이고, 워커 노드마다 `10.244.1.0/24`, `10.244.2.0/24`처럼 나뉜다. 노드 IP는 Docker의 kind 브리지 주소라서 세 노드가 같은 L2에 있다. 이 사실이 5절의 직접 라우팅이 가능한 이유다.
+
+```text
+Cluster Pod CIDR 10.244.0.0/16
+ +-- Node A (172.18.0.2)  podCIDR 10.244.1.0/24
+ +-- Node B (172.18.0.3)  podCIDR 10.244.2.0/24
+```
+
+IP 대역이 노드 단위로 묶여 있으므로, 목적지 IP만 보면 "어느 노드로 보낼지"가 정해진다. 라우팅이 쉬운 이유다.
+
+## 3. Pod가 만들어질 때 CNI가 하는 일
+
+네트워크 namespace(netns)는 인터페이스, IP, 라우팅 테이블을 따로 갖는 리눅스 커널의 격리 단위다. Pod마다 netns가 하나씩 있고, 그 안을 바깥과 이어 주는 것이 CNI의 일이다. CNI는 데몬이 아니라 실행 규약이다. 런타임이 플러그인 바이너리를 환경 변수와 함께 실행하고, 플러그인은 일을 마치면 결과 JSON을 돌려주고 끝난다. dockershim이 제거된 1.24부터 kubelet은 CNI를 직접 부르지 않고 런타임(containerd, CRI-O)이 부른다.
+
+```mermaid
+sequenceDiagram
+    participant K as kubelet
+    participant R as containerd
+    participant P as CNI plugin
+    K->>R: RunPodSandbox (CRI)
+    R->>R: Pod network namespace 생성
+    R->>P: ADD (CNI_NETNS, CNI_IFNAME=eth0)
+    P->>P: veth 쌍 생성, 한쪽을 eth0으로 이동
+    P->>P: IPAM으로 IP 할당, 경로 설정
+    P-->>R: 결과 JSON (IP, 경로)
+    R-->>K: sandbox 준비 완료
+```
+
+설정은 `/etc/cni/net.d`에서, 바이너리는 `/opt/cni/bin`에서 읽는다. `CNI_COMMAND`는 ADD, DEL, CHECK, GC, VERSION 중 하나이고(CNI 1.1 명세에는 플러그인 준비 상태를 묻는 STATUS도 있다), Pod 삭제 때는 DEL로 되돌린다. 한편 많은 구현은 노드 간 경로와 정책을 동기화하려고 별도 에이전트 DaemonSet(kindnetd, calico-node, cilium-agent)을 함께 띄운다. 바이너리는 한 번 실행되고 끝나지만, 에이전트는 계속 돈다는 점이 다르다.
+
+## 4. 같은 노드 안: veth 쌍과 ptp 대 bridge
+
+veth(virtual ethernet)는 양 끝이 이어진 가상 케이블이다. 한쪽 끝은 Pod의 netns 안에서 `eth0`이 되고, 다른 쪽 끝은 노드 netns에 남는다. 노드 안에서 Pod끼리 어떻게 이어 주느냐가 두 갈래다.
+
+- bridge: 노드에 리눅스 브리지(`cni0`)를 두고 모든 veth 노드 쪽 끝을 꽂아 L2로 스위칭한다.
+- ptp(point-to-point): 브리지 없이 Pod마다 `/32` 경로를 둔다. kind 기본 CNI인 kindnet이 이 방식이다.
+
+```text
+ptp (kindnet), no bridge
+
+ Pod pa netns     Node netns                         Pod pc netns
+ +------------+   +-----------------------------+   +------------+
+ | eth0       |<->| vethA                 vethC |<->| eth0       |
+ | 10.244.1.5 |   |                             |   | 10.244.1.6 |
+ +------------+   | routes:                     |   +------------+
+                  |   10.244.1.5/32 dev vethA   |
+                  |   10.244.1.6/32 dev vethC   |
+                  +-----------------------------+
+```
+
+veth 짝은 번호로 확인한다. Pod 안의 `eth0@ifN`과 `iflink`의 N은 "짝이 상대 namespace의 N번 인터페이스"라는 뜻이다.
+
+```bash
+kubectl exec -n lab pa -- ip -br addr show eth0
+```
+
+노드 쪽에서 N번 인터페이스를 찾으면 `vethXXXXXXXX@if2`가 보이고 `master cni0` 같은 브리지 표시는 없다. 브리지에 꽂히지 않았다는 뜻이다. `docker exec lab-worker ip route`에는 `10.244.1.5 dev vethXXXX scope host`처럼 Pod별 `/32` 경로가 있다. ptp는 ARP 브로드캐스트 영역이 없고 경로로 제어하는 대신 Pod마다 경로 항목이 늘어난다. bridge는 L2라 단순하지만 브리지와 netfilter의 상호작용을 신경 써야 한다.
+
+## 5. 노드 사이: 직접 라우팅과 최장 접두사 매칭
+
+목적지가 다른 노드의 podCIDR이면 노드가 라우팅한다. 라우팅 테이블에서 커널은 가장 구체적인 경로를 고른다. 이것이 IP 라우팅의 최장 접두사 매칭(LPM)이고, 구현 아이디어는 [Trie와 Radix tree](/posts/cs/algorithm/trie-radix-tree/)에서 다룬다.
+
+| 목적지 | 선택되는 경로 | 이유 |
+|---|---|---|
+| 10.244.1.5 (로컬 Pod) | `/32` dev vethA | 가장 구체적 |
+| 10.244.2.7 (다른 노드 Pod) | `10.244.2.0/24 via 172.18.0.3` | `/24`가 default보다 구체적 |
+| 8.8.8.8 | default via 172.18.0.1 | 나머지 전부 |
+
+```text
+Node A (172.18.0.2)                    Node B (172.18.0.3)
++-------------------------+            +-------------------------+
+| Pod a 10.244.1.5        |            | Pod b 10.244.2.7        |
+|   eth0                  |            |   eth0                  |
+|    | (1)                |            |    ^ (6)                |
+|   vethA                 |            |   vethB                 |
+|    | (2)                |            |    ^                    |
+|   route 10.244.2.0/24   |            |   route 10.244.2.7/32   |
+|         via 172.18.0.3  |            |         dev vethB (5)   |
+|    | (3)                |            |    ^                    |
+|   eth0 (node NIC) ------+---- (4) -->+-- eth0 (node NIC)       |
++-------------------------+            +-------------------------+
+
+(4) on the wire: src=10.244.1.5 dst=10.244.2.7, no NAT, no outer header
+```
+
+(1)에서 (6)까지 패킷의 출발지와 목적지는 한 번도 바뀌지 않는다. 노드 NIC에서 직접 확인할 수 있다. 디버그 Pod로 Node B의 NIC를 열고 다른 쪽에서 ping을 보낸다.
+
+```bash
+kubectl debug node/lab-worker2 -n lab -it --image=nicolaka/netshoot:v0.13 -- tcpdump -ni eth0 -c 6 icmp
+```
+
+`IP 10.244.1.x > 10.244.2.y: ICMP echo request`가 Pod IP 그대로 보인다. NAT도 없고 외부 IP/UDP 헤더도 없다. 같은 노드의 Pod끼리는 노드 NIC를 지나지 않으므로 `-i eth0`으로는 아무것도 잡히지 않는다.
+
+직접 라우팅에는 조건이 있다. 노드들이 같은 L2에 있거나(kindnet, flannel host-gw), BGP로 경로를 광고해야 한다(Calico BGP). 그리고 하부망이 Pod IP를 출발지로 가진 패킷을 받아 줘야 한다. 클라우드는 출발지/목적지 검사로 막는 경우가 많다.
+
+## 6. VXLAN 오버레이: 감싸서 보내고, 그만큼 MTU를 줄인다
+
+하부망이 Pod IP를 모를 때는 원래 L2 프레임 전체를 UDP로 감싸 노드 IP에서 노드 IP로 보낸다. 이것이 VXLAN이다. 하부망은 노드끼리 UDP만 통하면 되므로 어디서나 동작한다.
+
+```text
+VXLAN packet (IPv4 underlay)
+
++----------+----------+-------+--------+----------+----------+--------------+
+| Outer Eth| Outer IP |  UDP  | VXLAN  | Inner Eth| Inner IP | TCP + data   |
+|   14 B   |   20 B   |  8 B  |  8 B   |   14 B   | Pod->Pod |              |
++----------+----------+-------+--------+----------+----------+--------------+
+            \__________ overhead 50 B ___________/ \_______ Pod MTU _______/
+```
+
+MTU(Maximum Transmission Unit)는 한 링크가 실어 나를 수 있는 IP 패킷의 최대 크기이고, 이더넷 헤더는 여기에 들어가지 않는다. 그래서 바깥 Eth 14바이트는 빼고, 하부망 MTU 안에 들어가야 하는 추가분만 센다. 외부 IP 20 + UDP 8 + VXLAN 8 + 내부 Eth 14 = 50바이트이므로 다음이 성립해야 한다.
+
+$$
+\text{MTU}_{\text{pod}} \le \text{MTU}_{\text{underlay}} - 50
+$$
+
+하부망이 1500이면 Pod 인터페이스는 1450 이하다. Pod가 1500바이트 패킷을 보내면 캡슐화 후 1550이 되어 하부망 MTU를 넘는다. 이때 바깥 패킷은 분할되거나, DF(Don't Fragment, 분할 금지) 비트가 세워져 있으면 버려진다. 리눅스 커널의 VXLAN 기본 UDP 포트는 8472이고(flannel이 사용), IANA 표준 포트는 4789다. 오버레이 디버깅 때 tcpdump 필터에 어느 포트를 쓸지 헷갈리지 않아야 한다.
+
+한계 크기는 DF 비트를 세운 ping으로 잴 수 있다. 1472 + ICMP 8 + IP 20 = 1500이다.
+
+```bash
+kubectl exec -n lab pa -- ping -M do -s 1472 -c 2 $PB
+```
+
+kind 직접 라우팅에서는 1472가 성공하고 1473은 `message too long`이 나온다. VXLAN이었다면 한계는 1422가 된다. Pod MTU를 1500으로 잘못 둔 오버레이에서는 `-s` 값 기준 1423에서 1472 크기 패킷이 하부망에서 사라진다. MSS와 PMTUD의 원리는 [MTU, MSS, PMTUD](/posts/cs/network/mtu-mss-pmtud/)를 보면 된다.
+
+## 7. 방식 비교
+
+| 방식 | 얻는 것 | 잃는 것 | 예 |
+|---|---|---|---|
+| 직접 라우팅(L2 인접) | 캡슐화 없음, MTU 그대로, tcpdump에 Pod IP가 보임 | 노드가 같은 L2에 있어야 함 | kindnet, flannel host-gw |
+| BGP 라우팅 | L3 경계를 넘어도 캡슐화 없음 | 하부망 라우터와 BGP 운영 부담 | Calico BGP |
+| VXLAN, Geneve 오버레이 | 하부망 요구가 "노드끼리 UDP"뿐 | MTU 축소, 캡슐화 CPU 비용, 커널과 NIC 오프로드 버그 노출 | flannel vxlan, Calico VXLAN, Cilium 터널 |
+| 클라우드 네이티브 IP | Pod가 VPC IP를 직접 받음 | 서브넷 IP 고갈, 노드당 Pod 수가 NIC/IP 한도에 묶임 | 클라우드별 VPC CNI |
+
+선택 기준은 하부망을 얼마나 통제할 수 있느냐다. 통제할 수 있으면 직접 라우팅이 가장 단순하고 디버깅이 쉽다. 통제할 수 없으면 오버레이로 비용을 치르고 MTU를 맞춘다.
+
+## 8. 이 원리 때문에 생기는 장애
+
+```mermaid
+flowchart TD
+    A[다른 노드 Pod로만 통신 실패] --> B{ip route get 으로 경로가 있는가}
+    B -- 없음 --> C[CNI 에이전트 상태와 로그 확인]
+    B -- 있음 --> D{노드 NIC에서 패킷이 나가는가}
+    D -- 안 나감 --> C
+    D -- 나가는데 상대 NIC에 안 옴 --> E[보안 그룹, 출발지 목적지 검사, 터널 포트 확인]
+    D -- 도착함 --> F[NetworkPolicy와 상대 노드 경로 확인]
+```
+
+경로 하나가 지워지면 어떻게 보이는지 실제로 만들어 볼 수 있다. kind 노드는 일회용이라 안전하다.
+
+```bash
+docker exec lab-worker ip route del "$CIDR_B"
+```
+
+다른 노드의 `pb`로의 ping은 100% 손실이고 같은 노드의 `pc`는 성공한다. `/24` 경로가 사라지자 남은 가장 구체적인 경로가 default가 되고, 패킷은 Docker 게이트웨이로 나가 버린다. 경로는 CNI 에이전트가 원하는 상태(노드 목록과 podCIDR)에서 계산해 커널에 반영하는 실제 상태다. 에이전트가 주기적으로 맞추는 구현이면 잠시 뒤 복구되고, 이벤트에만 반응하는 구현이면 직접 복구해야 한다.
+
+장애를 유형별로 정리하면 다음과 같다.
+
+- MTU 불일치: ping과 작은 요청은 되는데 TLS 핸드셰이크(인증서 체인이 큼)나 큰 응답에서 멈춘다. ICMP Fragmentation Needed가 중간에서 막히면 PMTUD도 실패해 블랙홀이 된다.
+- 하부망이 Pod IP를 버림: 노드 간 Pod 통신만 조용히 실패한다. 같은 노드는 되므로 "가끔만 안 된다"로 보인다.
+- 노드 경로 누락: 에이전트가 특정 노드에서 죽어 podCIDR 경로가 갱신되지 않으면 새 노드의 Pod로 가는 트래픽만 실패한다.
+
+실제 사례로 flannel 이슈 #1279가 있다. Kubernetes 1.17 클러스터에서 다른 노드 Pod로 가는 Service IP 통신이 안 되고 CoreDNS 질의가 시간 초과됐다. 받는 노드의 dmesg에는 8472번 포트로 온 VXLAN 패킷에 대한 `UDP: bad checksum`이 쌓여 있었다.
+
+같은 문제를 겪은 다른 보고(kubernetes#88986)에서는 TCP 연결이 정확히 63초 뒤에야 성립했는데, 63초는 SYN 재전송 간격 1+2+4+8+16+32초의 합이다. 앞선 SYN 여섯 개가 모두 버려지고 있었다는 뜻이다.
+
+원인은 두 가지가 겹친 것이다. kube-proxy의 MASQUERADE 규칙이 `--random-fully`로 출발지 포트를 바꾸는데, VXLAN 장치를 지나며 패킷이 iptables를 두 번 통과해 SNAT가 두 번 일어났다. 그리고 두 번째 SNAT에서 UDP 체크섬을 제대로 고치지 않는 커널 버그가 있었다. 주로 호스트나 hostNetwork Pod에서 Service로 가는 트래픽에서 나타났다.
+
+임시 조치는 `ethtool -K flannel.1 tx-checksum-ip-generic off`로 VXLAN 장치의 체크섬 오프로드를 끄는 것이었고, Kubernetes 쪽은 SNAT 표시를 지운 뒤 masquerade하도록 고쳐졌으며(v1.16.13, v1.17.9, v1.18.6 이후), 커널도 netfilter 패치로 고쳐졌다. 오버레이는 캡슐화 계층만큼 버그가 노출될 면이 넓다는 예다.
+
+## 결론
+
+- Pod마다 IP를 주고 NAT 없이 통신한다는 모델이 요구이고, 구현은 CNI 플러그인이 맡는다.
+- 노드마다 podCIDR을 받고, CNI는 sandbox 생성 때 runtime이 ADD로 실행한 바이너리다. veth 쌍의 한쪽이 Pod의 eth0이 된다.
+- 노드 사이는 직접 라우팅(캡슐화 없음) 또는 오버레이(UDP 캡슐화, 50바이트 오버헤드)로 건넌다. 오버레이에서는 Pod MTU를 그만큼 줄여야 한다.
+- 장애는 "같은 노드만 되는가", "큰 패킷만 안 되는가"로 층을 나눠 본다.
+
+Service의 가상 IP가 이 경로 위에서 어떻게 DNAT되는지는 다음 글 [Service 가상 IP와 kube-proxy](/posts/dev/kubernetes/service-virtual-ip-kube-proxy/)에서 이어진다.
+
+## 출처
+
+- [Kubernetes network model](https://kubernetes.io/docs/concepts/services-networking/)
+- [Network plugins (dockershim 제거)](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/)
+- [CNI specification](https://www.cni.dev/docs/spec/)
+- [flannel backends: VXLAN Port](https://github.com/flannel-io/flannel/blob/master/Documentation/backends.md)
+- [RFC 7348: VXLAN](https://www.rfc-editor.org/rfc/rfc7348)
+- [flannel-io/flannel#1279](https://github.com/flannel-io/flannel/issues/1279)
+- [kubernetes/kubernetes#88986: 63 Second Service Routing Delay](https://github.com/kubernetes/kubernetes/issues/88986)
+- [kubernetes/kubernetes#92035: unmark packets before masquerading them](https://github.com/kubernetes/kubernetes/pull/92035)
+- [kube-controller-manager 명령줄 옵션](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/)
+- [kind 기본 설정(podSubnet 10.244.0.0/16)](https://github.com/kubernetes-sigs/kind/blob/main/pkg/internal/apis/config/default.go)
+- [ssup2: Kubernetes Connection Delay with VXLAN CNI Plugin](https://ssup2.github.io/blog-software/en/docs/issue/kubernetes-tcp-connection-delay-vxlan-cni-plugin)

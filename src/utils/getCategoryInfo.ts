@@ -53,7 +53,7 @@ const categoryInfo: Record<string, CategoryInfo> = {
   "cs/security": {
     label: "보안",
     description:
-      "비밀번호 저장을 위한 salt와 KDF처럼 백엔드 개발자가 알아야 할 보안의 기초 원리를 정리한다.",
+      "해시와 HMAC, 대칭 암호의 운용 모드와 AEAD, 공개키 암호와 디지털 서명, 키 교환, 비밀번호 저장까지 백엔드 개발자가 알아야 할 암호의 기초 원리를 정리한다.",
   },
   dev: {
     label: "개발 실무",
@@ -89,6 +89,11 @@ const categoryInfo: Record<string, CategoryInfo> = {
     label: "데이터베이스 실무",
     description:
       "FK 없는 스키마 설계, SQL NULL과 3값 논리 때문에 생긴 필터 버그처럼 실제 서비스의 데이터베이스 설계와 쿼리 문제를 다룬다.",
+  },
+  "dev/kubernetes": {
+    label: "쿠버네티스",
+    description:
+      "컴포넌트 구조와 API 요청 흐름에서 시작해 etcd와 컨트롤러, Pod 라이프사이클과 배포, 스케줄링과 리소스, Service와 네트워킹, 오토스케일링과 장애 추적까지 쿠버네티스 내부가 어떤 순서로 동작하는지 따라간다.",
   },
   "dev/messaging": {
     label: "메시징",

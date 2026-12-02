@@ -1,0 +1,218 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:16:00.000Z
+title: probe, startup과 liveness와 readiness가 각각 막는 것
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - probe
+  - liveness
+  - readiness
+description: startup, liveness, readiness probe가 kubelet에서 어떤 순서로 실행되고 실패했을 때 재시작과 트래픽 제외 중 무엇을 일으키는지 실습과 함께 정리한다.
+---
+
+## 개요
+
+컨테이너 프로세스가 떠 있다는 사실과 요청을 받을 수 있다는 사실은 다르다. 프로세스는 살아 있어도 설정을 읽는 중일 수 있고, 데드락에 빠져 아무 응답도 못 할 수도 있다. Kubernetes는 이 차이를 kubelet이 주기적으로 던지는 점검, 곧 probe(프로브)로 판정한다.
+
+probe는 세 종류이고, 이름이 비슷해도 실패했을 때의 결과가 완전히 다르다. 하나는 컨테이너를 죽이고, 하나는 트래픽에서만 뺀다. 이 차이를 모르고 설정하면 멀쩡한 앱을 재시작 루프에 빠뜨리거나, 반대로 고장 난 앱에 트래픽을 계속 보내게 된다.
+
+이 글은 [Pod 라이프사이클: phase와 condition](/posts/dev/kubernetes/pod-lifecycle-phase-condition/)에서 다룬 Ready condition이 어떻게 결정되는지를 이어서 본다. kind 클러스터 준비 방법은 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)에 있고, 이 글의 명령은 그 클러스터의 `lab` 네임스페이스를 기준으로 한다. 이 글의 기본값과 동작은 kubernetes.io 문서(v1.37)를 기준으로 확인했다.
+
+## 1. 세 probe는 서로 다른 질문에 답한다
+
+세 probe는 각자 다른 질문을 던지고, 실패했을 때 다른 복구 수단을 쓴다.
+
+| 구분 | 던지는 질문 | 실패하면 | 잘못 쓰면 |
+|---|---|---|---|
+| startup | 기동이 끝났는가 | 컨테이너를 죽이고 restartPolicy에 따라 재시작 | 임계가 짧으면 느린 앱이 기동 중에 죽는다 |
+| liveness | 회복 불가능한 고장인가 | 컨테이너를 재시작 | 외부 의존성이나 부하에 반응하면 재시작이 연쇄된다 |
+| readiness | 지금 트래픽을 받아도 되는가 | 컨테이너는 그대로 두고 트래픽 대상에서만 제외 | 모든 Pod가 동시에 실패하면 엔드포인트가 0개가 된다 |
+
+핵심은 복구 수단이 둘이라는 점이다. 재시작은 데드락처럼 프로세스를 새로 띄워야 풀리는 문제에만 의미가 있다. 일시적인 과부하나 의존 서비스의 장애는 재시작해도 풀리지 않으므로, 트래픽만 잠시 빼는 readiness가 맡아야 한다.
+
+세 probe의 공통 동작은 kubelet이 컨테이너 안(exec)이나 Pod IP(httpGet, tcpSocket, grpc)로 요청을 보내고 결과를 보는 것이다. probe는 노드의 kubelet에서 나가므로 tcpSocket의 host에 Service 이름을 쓰면 해석되지 않는다.
+
+## 2. kubelet은 연속 실패 횟수로 판정한다
+
+probe 하나의 실패가 곧바로 결과를 뒤집지는 않는다. kubelet 안에서 probe를 관리하는 부분인 prober manager가 (Pod, 컨테이너, probe 종류)마다 워커를 하나씩 두고 `periodSeconds`마다 probe를 실행한다. 연속 실패가 `failureThreshold`에 닿으면 실패로 확정하고, 연속 성공이 `successThreshold`에 닿으면 성공으로 확정한다.
+
+```mermaid
+flowchart TD
+    A[probe 실행] --> B{결과}
+    B -->|성공| C[연속 실패 0으로 초기화]
+    B -->|실패| D[연속 실패 +1]
+    D --> E{failureThreshold 도달}
+    E -->|아니오| A
+    E -->|예| F[실패 확정]
+    C --> A
+    F --> G[종류별 조치]
+```
+
+기본값은 다음과 같다.
+
+| 필드 | 기본값 | 의미 |
+|---|---|---|
+| initialDelaySeconds | 0 | 컨테이너 시작 후 첫 probe까지 기다리는 시간 |
+| periodSeconds | 10 | probe 실행 간격 |
+| timeoutSeconds | 1 | 응답을 기다리는 시간 |
+| successThreshold | 1 | 성공 확정에 필요한 연속 성공 횟수. liveness와 startup은 1만 가능 |
+| failureThreshold | 3 | 실패 확정에 필요한 연속 실패 횟수 |
+
+이 구조에서 실패를 알아채는 데 걸리는 최악의 시간은 대략 다음과 같다.
+
+$$
+T_{\text{detect}} \approx \text{failureThreshold} \times \text{periodSeconds}
+$$
+
+기본값이면 3 x 10초, 곧 고장이 시작된 뒤 30초 안팎에 실패가 확정된다(각 probe의 `timeoutSeconds`만큼 더 늦어질 수 있다). 임계를 낮추면 빨리 알아채지만 일시적인 지연을 고장으로 오판하기 쉽고, 높이면 오판은 줄지만 감지가 늦다. 이는 분산 시스템의 장애 감지기가 겪는 오탐과 미탐의 트레이드오프와 같다. 자세한 배경은 [장애 감지기](/posts/cs/distributed/failure-detectors/) 글에서 다룬다.
+
+또 하나 기억할 규칙이 있다. probe 종류가 아예 없으면 그 결과는 항상 Success로 간주한다. readiness probe를 정의하지 않으면 컨테이너가 시작되자마자 Ready가 되어, 아직 준비되지 않은 앱에 트래픽이 간다. 반대로 readiness는 첫 probe 전의 initial delay 구간에서는 Failure로 간주한다.
+
+## 3. startup probe, 기동이 끝날 때까지 다른 probe를 막는다
+
+startup probe(스타트업 프로브)가 필요한 이유는 느리게 뜨는 앱 때문이다. 기동에 60초가 걸리는 앱에 liveness를 `initialDelaySeconds: 5`, `periodSeconds: 10`, `failureThreshold: 3`으로 걸면, probe가 5초, 15초, 25초에 나가 세 번 연속 실패하므로 25초 안팎에 컨테이너를 죽이는 절차가 시작된다. 앱은 영원히 기동을 끝내지 못한다.
+
+예전에는 `initialDelaySeconds`를 크게 잡아 해결했다. 하지만 이러면 정상 기동이 빨라도 항상 그만큼 기다리고, 기동 뒤의 데드락 감지도 같이 늦어진다. startup probe는 이 둘을 분리한다. startup probe가 성공할 때까지 liveness와 readiness는 실행되지 않고, 이들의 initialDelay 카운트도 그 뒤에 시작한다. 기동은 한 번만 판정하므로 startup probe는 성공하면 더 돌지 않는다.
+
+```
+time       0s                          startup succeeds (e.g. 20s)
+           |                           |
+startup    [==== runs every 2s =======]  done, never runs again
+liveness   ...... not executed ........[==== periodic, fail -> restart ====>
+readiness  ...... not executed ........[==== periodic, fail -> NotReady ===>
+Pod Ready  False                       True (after first readiness success)
+```
+
+공식 문서의 예처럼 `failureThreshold * periodSeconds`가 최악의 기동 시간을 덮도록 잡는다. 아래 설정은 30 x 2초, 곧 60초까지 기동을 기다린다. startup probe가 끝내 성공하지 못하면 컨테이너는 그 시간이 지난 뒤 죽고 restartPolicy를 따른다.
+
+```yaml
+startupProbe:
+  httpGet: { path: /healthz, port: 8080 }
+  periodSeconds: 2
+  failureThreshold: 30
+```
+
+실습에서는 기동에 20초 걸리는 앱을 흉내 낸다. 파일 세 개(`/tmp/started`, `/tmp/healthy`, `/tmp/ready`)로 상태를 표현하고, probe는 `test -f`로 파일 존재를 본다. startup, liveness, readiness가 모두 달린 Deployment(replicas 2)와 같은 이름의 Service를 만들고 Pod를 지켜본다. 컨테이너 부분은 다음과 같다.
+
+```yaml
+image: busybox:1.36
+command: ["sh", "-c", "sleep 20; touch /tmp/started /tmp/healthy /tmp/ready; sleep 3600"]
+startupProbe:   { exec: { command: ["test", "-f", "/tmp/started"] }, periodSeconds: 2, failureThreshold: 30 }
+livenessProbe:  { exec: { command: ["test", "-f", "/tmp/healthy"] }, periodSeconds: 3, failureThreshold: 2 }
+readinessProbe: { exec: { command: ["test", "-f", "/tmp/ready"] },   periodSeconds: 3, failureThreshold: 1 }
+```
+
+```bash
+kubectl apply -n lab -f probe-demo.yaml   # replicas 2, 앱은 sleep 20 뒤 세 파일 생성
+kubectl get pods -n lab -l app=probe-demo -w
+```
+
+처음 약 20초 동안은 STATUS가 Running인데 READY가 0/1이다. 컨테이너는 떠 있지만 startup probe를 통과하지 못했고, 그동안 readiness는 실행되지 않아 Pod는 Ready가 아니다. 20초쯤 뒤에 1/1이 된다.
+
+## 4. liveness probe, 실패하면 컨테이너를 죽인다
+
+liveness probe(라이브니스 프로브)는 프로세스가 회복 불가능한 상태인지를 본다. 임계를 넘으면 kubelet이 그 컨테이너를 재시작한다. 죽이는 방식은 Pod 삭제와 같은 정상 종료다. 먼저 SIGTERM을 보내고, 종료 유예 시간(`terminationGracePeriodSeconds`, 기본 30초)이 지나도 살아 있으면 SIGKILL로 강제 종료한다. liveness나 startup probe에 probe 레벨 `terminationGracePeriodSeconds`를 두면 이 경우에 한해 Pod 값을 덮어쓴다. 이 필드는 v1.28에서 stable이 되었고, readiness에는 설정할 수 없다.
+
+재시작은 즉시 반복되지 않는다. 컨테이너가 다시 죽으면 kubelet은 10초, 20초, 40초 식으로 지수 백오프(exponential backoff, 실패할 때마다 대기를 두 배로 늘리는 방식) 지연을 두고 다시 띄우며 상한은 300초(5분)이다. 컨테이너가 10분 동안 문제없이 돌면 대기 시간이 처음으로 돌아간다. 백오프 대기 중인 상태가 `CrashLoopBackOff`다.
+
+v1.37 기준으로 노드마다 이 상한을 kubelet 설정(`crashLoopBackOff.maxContainerRestartPeriod`)으로 낮출 수 있고(KubeletCrashLoopBackOffMax, v1.35부터 beta로 기본 활성), 시작 1초와 상한 60초로 줄이는 ReduceDefaultCrashLoopBackOffDecay는 alpha라 기본으로 꺼져 있다. 관련 상태 전이는 [Pod 라이프사이클](/posts/dev/kubernetes/pod-lifecycle-phase-condition/)에서 다뤘다.
+
+```
+liveness fails -> SIGTERM -> (grace period) -> SIGKILL -> wait -> start again
+
+crash count   1     2     3     4     5      6      7 ...
+wait before   10s   20s   40s   80s   160s   300s   300s (cap)
+STATUS        Running while up, CrashLoopBackOff while waiting
+reset         runs 10 min without trouble -> wait goes back to 10s
+```
+
+실습에서 liveness만 실패시켜 본다. 앞 단계에서 만든 Pod 하나의 `/tmp/healthy`를 지우면 된다. `$POD`는 probe-demo Pod 중 하나의 이름이다.
+
+```bash
+kubectl exec -n lab $POD -- rm /tmp/healthy
+kubectl describe pod -n lab $POD | sed -n '/Events:/,$p'
+```
+
+`failureThreshold: 2`에 `periodSeconds: 3`이므로 6초쯤 뒤에 이벤트에 `Liveness probe failed`와 재시작한다는 메시지가 남는다. RESTARTS가 1로 느는 것은 그보다 늦을 수 있다. 실습의 `sh`는 PID 1로 돌면서 SIGTERM 핸들러가 없는데, 리눅스는 PID 네임스페이스 바깥에서 온 신호 중 핸들러가 없는 것을 init 프로세스에 전달하지 않는다. 그래서 SIGTERM은 무시되고 유예 시간 30초가 지나 SIGKILL로 끝난다. 재시작된 컨테이너는 파일이 사라진 새 파일 시스템에서 다시 기동하므로, 20초 동안은 다시 0/1이 된다.
+
+startup probe 없이 같은 앱을 짧은 liveness로 돌리면 이 루프를 만든다. 앱은 20초 뒤에 healthy가 되는데 liveness가 `periodSeconds: 2`, `failureThreshold: 2`이면 약 4초에 실패가 확정되어 앱이 20초를 넘기지 못한다. 이때 증상은 마지막 상태가 Terminated, 종료 코드 137(128 + 9, SIGKILL로 끝났다는 뜻), 이벤트에 `Liveness probe failed`다. 종료 코드 137은 OOM으로 죽어도 나오므로, describe의 Reason이 OOMKilled인지 Error인지로 구분한다. 해결은 startup probe를 추가하는 것이다.
+
+## 5. readiness probe, 죽이지 않고 트래픽에서만 뺀다
+
+readiness probe(레디니스 프로브)는 컨테이너 수명 내내 계속 돈다. 실패하면 컨테이너는 계속 실행되고 해당 컨테이너가 not ready가 되어 Pod의 Ready condition이 false가 된다. 그 뒤 흐름은 다음과 같다.
+
+```mermaid
+sequenceDiagram
+    participant K as kubelet
+    participant A as kube-apiserver
+    participant E as EndpointSlice 컨트롤러
+    participant P as kube-proxy와 CNI
+    K->>A: Pod status, Ready=false
+    A-->>E: Pod 변경 감지
+    E->>A: EndpointSlice의 해당 주소를 ready=false로 갱신
+    A-->>P: EndpointSlice 변경 감지
+    P->>P: 새 연결 대상에서 제외
+```
+
+Pod의 Ready는 모든 컨테이너가 ready(ContainersReady)이고 모든 readinessGates가 충족될 때 true가 된다. 롤링 업데이트는 새 Pod가 Ready(그리고 `minReadySeconds`)가 되어야 다음 단계로 가므로, readiness는 배포의 속도 조절 장치이기도 하다. 이 부분은 [Deployment 롤링 업데이트](/posts/dev/kubernetes/deployment-rolling-update/)에서 이어서 본다.
+
+실습에서는 한 Pod의 `/tmp/ready`만 지운다.
+
+```bash
+kubectl exec -n lab $POD -- rm /tmp/ready
+kubectl get endpointslices -n lab -l kubernetes.io/service-name=probe-demo \
+  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{" ready="}{.conditions.ready}{"\n"}{end}'
+```
+
+해당 Pod만 READY 0/1이 되고 RESTARTS는 0 그대로다. 엔드포인트 중 하나가 ready=false로 바뀐다(버전과 구현에 따라 목록에서 빠져 보일 수도 있다). 파일을 다시 만들면 몇 초 안에 Ready로 돌아온다. 한 가지 더, 문서에 따르면 컨테이너가 Ready가 아닌 동안 readiness probe는 Pod를 빨리 Ready로 만들기 위해 `periodSeconds` 간격과 다른 시점에도 실행될 수 있다.
+
+readiness와 liveness는 서로를 기다리지 않는다. 공식 문서도 liveness probe는 readiness probe의 성공을 기다리지 않으니, liveness를 늦게 시작하고 싶다면 `initialDelaySeconds`나 startup probe를 쓰라고 안내한다. "Ready가 된 다음부터 liveness가 돈다"고 가정하면 기동 중 재시작을 설명하지 못한다.
+
+## 6. 점검 방식 네 가지
+
+probe가 어떻게 점검하느냐도 하나만 고른다.
+
+| 방식 | 성공 조건 | 주의점 |
+|---|---|---|
+| exec | 명령 종료 코드 0 | 실행마다 프로세스를 fork하므로 Pod 밀도가 높은 노드에서 CPU 부담 |
+| httpGet | 상태 코드 200 이상 400 미만 | 응답 본문은 10KiB까지만 읽는다. 다른 호스트로의 리다이렉트는 따라가지 않고 성공 처리하며 ProbeWarning 이벤트를 남긴다 |
+| tcpSocket | 포트가 열려 있음 | 연결 직후 상대가 끊어도 성공이라 얕은 점검이다 |
+| grpc | 응답 status가 SERVING | gRPC Health Checking Protocol을 구현해야 한다. v1.27에서 stable |
+
+가장 흔한 것은 httpGet이다. 같은 앱이라도 liveness와 readiness가 보는 엔드포인트를 나누는 편이 안전하다. 가벼운 `/healthz`는 프로세스가 응답하는지만 보고, 필수 백엔드 확인은 `/ready`처럼 readiness 전용 엔드포인트가 맡는다. 같은 가벼운 엔드포인트를 둘 다 쓸 때는 liveness의 `failureThreshold`를 readiness보다 크게 잡는다. 그러면 Pod가 먼저 트래픽에서 빠진 채 한동안 지켜보다가, 그래도 회복하지 못할 때만 재시작된다. 공식 문서가 소개하는 흔한 패턴이다.
+
+## 7. 잘못 쓰면 장애를 키운다
+
+probe 설정 실수는 한 Pod의 문제로 끝나지 않고 전체 장애로 번지는 경우가 많다.
+
+첫째, liveness에 DB나 외부 API 확인을 넣은 경우다. DB가 잠깐 느려지면 모든 Pod의 liveness가 동시에 실패해 전부 재시작하고, 재연결과 캐시 워밍 부하가 DB를 더 압박한다. 공식 문서도 liveness를 잘못 구현하면 높은 부하에서 컨테이너가 재시작되는 연쇄 장애가 생길 수 있다고 경고한다. 외부 의존성 확인은 readiness로 옮긴다.
+
+둘째, `timeoutSeconds` 기본값 1초와 CPU 제한이 만나는 경우다. CPU limit에 걸려 응답이 1초를 넘기면 앱이 멀쩡해도 probe는 실패한다. 부하가 높을수록 probe가 먼저 실패하고, 재시작이 부하를 더 키운다. 배경은 [CFS vruntime과 컨테이너 CPU throttling](/posts/cs/os/cfs-scheduler-cpu-throttling/)에 있다.
+
+셋째, 모든 Pod가 not ready가 되는 경우다. 과부하로 전원이 readiness에 실패하면 Service의 엔드포인트가 0개가 되어 느림이 전면 장애로 바뀐다. readiness를 부하에 민감하게 설계하려면 신중해야 한다.
+
+실제 설정 예시는 아래와 같다. liveness와 startup이 같은 가벼운 엔드포인트를 쓰고, 필수 백엔드는 readiness가 본다.
+
+```yaml
+startupProbe:   { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 2,  failureThreshold: 30 }
+livenessProbe:  { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 10, failureThreshold: 3 }
+readinessProbe: { httpGet: { path: /ready,   port: 8080 }, periodSeconds: 5,  failureThreshold: 1 }
+```
+
+## 결론
+
+probe 세 종류는 같은 메커니즘, 곧 kubelet의 연속 실패 판정을 쓰지만 실패 뒤의 조치가 다르다. startup은 기동이 끝날 때까지 다른 probe를 막고, liveness는 회복 불가능한 고장에 재시작으로 대응하며, readiness는 재시작 없이 트래픽에서만 뺀다.
+
+정리하면 설계 원칙은 셋이다. 재시작이 해결하지 못하는 문제는 liveness에 넣지 않는다. 느린 기동은 `initialDelaySeconds`가 아니라 startup probe로 덮는다. `failureThreshold`와 `periodSeconds`로 감지 속도와 오탐 사이의 균형을 잡는다.
+
+다음 글에서는 Pod가 종료될 때 엔드포인트 제거와 SIGTERM이 병렬로 일어나는 문제를 본다. [Pod graceful termination](/posts/dev/kubernetes/pod-graceful-termination/)으로 이어진다.
+
+## 출처
+
+- [Liveness, Readiness, and Startup Probes (Kubernetes concepts)](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
+- [Configure Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/)
+- [Pod Lifecycle: container restart policy와 백오프](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/)
+- [gRPC Health Checking Protocol](https://grpc.io/docs/guides/health-checking/)
+- [pid_namespaces(7): init 프로세스와 신호](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)

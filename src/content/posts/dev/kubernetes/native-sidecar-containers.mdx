@@ -1,0 +1,201 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:18:00.000Z
+title: 네이티브 사이드카 컨테이너, 시작과 종료 순서
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - sidecar
+  - kubelet
+  - init-container
+description: initContainers 안에 restartPolicy Always를 적은 네이티브 사이드카가 kubelet의 시작 순서, 종료 순서, Job 완료 판정을 어떻게 바꾸는지 정리한다.
+---
+
+## 개요
+
+로그 수집기, 서비스 메시 프록시, 비밀 값을 가져오는 에이전트처럼 메인 앱 옆에서 Pod 수명 내내 도는 보조 컨테이너를 사이드카(sidecar)라고 부른다. 예전에는 사이드카를 그냥 일반 컨테이너로 넣었다. 그러면 앱이 프록시보다 먼저 떠서 첫 요청이 실패하고, 종료 때는 프록시가 먼저 죽어 마지막 요청이 끊기고, Job의 앱이 끝나도 사이드카가 계속 돌아 Job이 끝나지 않는다.
+
+네이티브 사이드카는 이 세 문제를 kubelet 수준에서 풀려고 만든 기능이다. 이 글은 사이드카가 시작과 종료의 어느 시점에 바통을 넘기는지, 그 순서를 누가 지키는지를 따라간다.
+
+컴포넌트 이름과 kind 클러스터 준비는 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를 따른다. 컨테이너가 "준비됐다"고 말하는 방법은 [probe 글](/posts/dev/kubernetes/probes-startup-liveness-readiness/)에서, Pod 종료 신호의 흐름은 [graceful termination 글](/posts/dev/kubernetes/pod-graceful-termination/)에서 먼저 다룬다.
+
+## 1. 일반 컨테이너 사이드카가 겪던 문제
+
+Pod 안의 일반 컨테이너(`containers`)끼리는 시작과 종료 순서가 보장되지 않는다. kubelet은 목록 순서대로 시작을 요청하지만 앞 컨테이너가 준비되길 기다리지 않는다. 종료 때도 모든 컨테이너가 거의 동시에 SIGTERM을 받는다. 그리고 Pod는 모든 컨테이너가 끝나야 끝난다.
+
+핵심 아이디어는 한 문장이다. **사이드카를 "끝나지 않는 init 컨테이너"로 만들면, init 컨테이너가 이미 가진 순서 보장을 그대로 빌릴 수 있다.**
+
+| 방식 | 시작 순서 | 종료 순서 | Job 완료 |
+|---|---|---|---|
+| 일반 컨테이너로 넣은 사이드카 | 보장 없음 | 동시에 SIGTERM | 사이드카가 안 끝나면 Job도 안 끝남 |
+| 일반 init 컨테이너 | 종료까지 대기 | 이미 끝나 있음 | 영향 없음 |
+| 네이티브 사이드카 | started까지 대기 | 메인 이후, 선언의 역순 | 메인만 보고 완료 |
+
+일반 init 컨테이너는 순서는 좋지만 계속 도는 일을 할 수 없다. 일반 컨테이너는 계속 돌 수 있지만 순서가 없다. 네이티브 사이드카는 두 장점을 합친 자리에 있다. 쿠버네티스 문서 기준으로 이 기능은 v1.28에 처음 들어왔고, v1.29부터 기본 활성이며, v1.33에서 stable이 됐다. 기능 게이트 `SidecarContainers`는 잠겨 있어 끌 수 없다.
+
+## 2. 선언 방법: init 컨테이너에 restartPolicy를 붙인다
+
+사이드카를 위한 별도 필드는 없다. `initContainers` 항목 하나에 컨테이너 수준 `restartPolicy: Always`를 적으면 그 컨테이너가 사이드카다. 새 필드 대신 init 컨테이너를 쓴 덕분에 "목록 순서대로 시작한다"는 기존 의미를 그대로 쓰고, 사이드카를 다른 init 컨테이너 사이 어디에든 끼워 넣을 수 있다. 예를 들어 비밀 값을 받는 사이드카 다음에 그 값을 쓰는 일반 init, 그다음에 앱을 둘 수 있다.
+
+```yaml
+spec:
+  initContainers:
+  - name: setup               # 일반 init: 끝나야 다음으로
+    image: busybox:1.36
+    command: ["sh","-c","sleep 3"]
+  - name: log-shipper         # 사이드카
+    image: busybox:1.36
+    restartPolicy: Always     # 이 한 줄이 사이드카의 표시
+    startupProbe:
+      exec: {command: ["test","-f","/tmp/started"]}
+  containers:
+  - name: app
+    image: nginx:1.27-alpine
+```
+
+일반 init 컨테이너에는 `startupProbe`, `livenessProbe`, `readinessProbe`를 쓸 수 없지만, 사이드카에는 세 probe를 모두 쓸 수 있다. 사이드카는 계속 도는 컨테이너이므로 상태를 점검할 수 있어야 하기 때문이다.
+
+| 구분 | 일반 init | 네이티브 사이드카 | 메인 컨테이너 |
+|---|---|---|---|
+| 위치 | `initContainers` | `initContainers` | `containers` |
+| 다음으로 넘어가는 조건 | exit 0 | started | 기다리지 않음 |
+| probe | 불가 | 가능 | 가능 |
+| 종료 후 | 끝남 | 재시작 | Pod 정책에 따름 |
+
+## 3. 시작 순서: 바통을 넘기는 조건은 started다
+
+kubelet은 매 동기화마다 spec과 실제 컨테이너 상태를 비교해 "지금 시작할 다음 init 컨테이너"를 계산한다. 명령 큐가 아니라 현재 상태를 보고 정하므로 kubelet이 재시작돼도 이어서 진행한다.
+
+```mermaid
+sequenceDiagram
+    participant K as kubelet
+    participant R as containerd
+    K->>R: RunPodSandbox
+    K->>R: create and start setup
+    R-->>K: setup exit 0
+    K->>R: create and start log-shipper
+    Note over K: wait for started (startup probe)
+    K->>R: create and start app
+    Note over K,R: log-shipper and app run together
+```
+
+일반 init은 exit 0까지, 사이드카는 `started: true`까지만 기다린다. `started`는 startup probe가 있으면 그 성공 시점이고, 없으면 컨테이너 프로세스가 시작되고 postStart 훅이 끝난 시점이다(KEP-753 기준). 사이드카가 여러 개면 선언 순서대로 하나씩 밟는다. 이 과정은 `kubectl get pod`의 STATUS에서 `Init:0/2`, `Init:1/2`, `PodInitializing`, `Running`으로 보인다.
+
+시작 기준을 probe로 삼은 이유는 "프로세스가 떴다"와 "프록시가 트래픽을 받을 준비가 됐다"가 다르기 때문이다. 앱이 의존하는 준비 시점을 사용자가 startup probe로 정의하게 한 것이다. 반대로 사이드카의 readiness probe는 시작 순서에 관여하지 않는다. 프록시가 트래픽을 받을 때까지 앱 시작을 막고 싶다면 startup probe를 걸어야 한다.
+
+직접 확인하려면 사이드카를 8초 늦게 started로 만든 Pod를 띄우고 노드의 런타임 타임스탬프를 본다. 아래 명령은 kind 노드 컨테이너 안에서 crictl로 각 컨테이너의 생성 시각을 시간순으로 보여 준다.
+
+```bash
+NODE=$(kubectl -n lab get pod sidecar-demo -o jsonpath='{.spec.nodeName}')
+POD=$(docker exec $NODE crictl pods --name sidecar-demo -q)
+for c in $(docker exec $NODE crictl ps -a --pod $POD -q); do
+  docker exec $NODE crictl inspect $c | jq -r '[.status.metadata.name, .status.createdAt, (.status.finishedAt // "-")] | @tsv'
+done | sort -k2
+```
+
+log-shipper의 생성 시각은 setup의 종료 직후이고, app의 생성 시각은 log-shipper 시작 후 약 8초에 probe 주기를 더한 뒤다. app이 사이드카의 started에 묶여 있다는 증거다.
+
+## 4. 런타임은 순서를 모른다
+
+순서를 정하는 쪽은 kubelet이고, 컨테이너 런타임(containerd)은 순서 개념이 없다. CRI에는 "이 컨테이너를 만들어라, 시작하라, 멈춰라" 같은 단위 명령만 간다.
+
+```
+ kubelet  (owns the order and restart policy)
+    |  CRI: create / start / stop, one container at a time
+    v
+ containerd  (no idea which one is a sidecar)
+    |
+    +-- setup        independent container
+    +-- log-shipper  independent container
+    +-- app          independent container
+        all inside the same pod sandbox
+```
+
+실제로 사이드카 컨테이너의 `crictl inspect` annotation에는 사이드카임을 나타내는 정보가 없다. 그래서 CRI-O 같은 다른 런타임으로 바꿔도 사이드카 순서는 똑같이 동작한다. 순서가 깨졌을 때 원인을 찾을 곳도 런타임이 아니라 kubelet의 상태와 이벤트다.
+
+## 5. 실행 중: 독립 재시작과 Ready 판정
+
+사이드카가 종료되면 kubelet은 Pod의 `restartPolicy`가 `Never`나 `OnFailure`여도 그 사이드카만 다시 시작한다. 컨테이너 수준 `restartPolicy: Always`가 Pod 수준 정책보다 우선하기 때문이다. 메인 컨테이너는 건드리지 않는다. 사이드카에는 liveness probe도 걸 수 있어, 멈춘 사이드카를 kubelet이 재시작하게 할 수 있다.
+
+사이드카의 readiness probe 결과는 메인 컨테이너와 함께 Pod의 Ready 조건 계산에 들어간다. 프록시가 Not Ready면 앱이 멀쩡해도 Pod는 Service의 Ready 엔드포인트에서 빠진다. `kubectl`의 READY 열(예: 2/2)도 사이드카를 센다.
+
+스케줄링에도 영향이 있다. 사이드카는 메인과 동시에 살아 있으므로 요청량이 더해지고, 일반 init은 끝나고 사라지므로 최대값만 본다. 문서의 설명을 식으로 쓰면 Pod의 실효 요청량은 다음과 같다. 여기서 $S_i$는 $i$번째 일반 init보다 앞에 선언된 사이드카의 요청 합이다.
+
+$$
+R_{pod} = \max\left( R_{main} + R_{sidecars},\ \max_i \left( R_{init_i} + S_i \right) \right)
+$$
+
+그래서 `initContainers` 안에서 사이드카와 일반 init의 선언 순서가 Pod의 실효 요청량을 바꿀 수 있다. 사이드카의 requests는 스케줄링 결과에 직접 영향을 준다.
+
+## 6. Job 완료: 메인만 본다
+
+Pod가 끝났는지는 메인 컨테이너만 보고 정한다. 메인 컨테이너가 모두 끝나면 kubelet이 남은 사이드카를 종료시키고, 사이드카가 남아 있어도 Job 완료를 막지 않는다. 실습에서는 메인이 exit 0으로 끝난 Pod의 phase가 Succeeded가 되고, job 컨트롤러가 그 Pod를 보고 Job을 Complete로 처리한다.
+
+```mermaid
+flowchart LR
+    A[main container exits] --> B[kubelet stops sidecars]
+    B --> C[Pod phase Succeeded]
+    C --> D[job controller marks Job Complete]
+```
+
+일반 컨테이너로 넣은 사이드카는 "모든 컨테이너가 끝나야 Pod가 끝난다"는 규칙 때문에 Job을 끝내지 못했다. 실습에서 같은 작업을 두 방식으로 돌려 보면 차이가 바로 보인다.
+
+```bash
+kubectl -n lab get jobs,pods -w
+```
+
+네이티브 사이드카를 쓴 `job-native`는 Complete가 되고 Pod는 `0/2 Completed`가 된다. 일반 컨테이너로 넣은 `job-legacy`는 work만 끝난 채 `1/2 NotReady`로 남아 Job이 Running에 머문다.
+
+## 7. 종료 순서: 메인이 멈춘 뒤 사이드카를 역순으로
+
+Pod에 `deletionTimestamp`가 찍히면 kubelet은 메인 컨테이너에 preStop 훅과 SIGTERM을 보낸다. 이때 사이드카는 건드리지 않는다. 메인이 모두 멈춘 뒤에야 사이드카를 선언의 역순으로 하나씩 종료한다. 앞에 선언된 사이드카(예: 네트워크 프록시)가 뒤에 선언된 사이드카보다 오래 산다.
+
+```
+time ->   0s               5s             ~6s
+app       [preStop sleep 5][SIGTERM, stop]
+log-ship  [................running.......][SIGTERM][bye]
+                                          ^
+                          sent only after app is fully stopped
+```
+
+이 모든 과정은 Pod 하나의 `terminationGracePeriodSeconds` 안에서 일어난다. 유예 시간은 하나를 나눠 쓴다. 메인이 시간을 다 쓰면 사이드카는 SIGTERM을 받자마자, 혹은 받지도 못하고 SIGKILL될 수 있다. 쿠버네티스 문서도 이 경우 사이드카의 0이 아닌 종료 코드는 Pod 종료 중에는 정상이며 외부 도구가 대체로 무시해야 한다고 설명한다.
+
+실습에서 삭제 후 이벤트를 보면 순서가 드러난다.
+
+```bash
+kubectl -n lab get events -w -o custom-columns=TIME:.lastTimestamp,OBJ:.involvedObject.name,REASON:.reason,MSG:.message
+```
+
+`Killing`이 app에 먼저 찍히고, preStop 5초와 종료 시간 뒤에 log-shipper에 찍힌다. 사이드카 로그의 SIGTERM 수신 시각이 두 번째 `Killing` 시각과 일치한다. 30초 유예에서 preStop을 `sleep 28`로 바꾸면 사이드카는 정리 로그를 남기기 전에 SIGKILL될 것이다. 대책은 유예 시간을 "메인 종료 + 사이드카 종료"의 합으로 잡는 것이다.
+
+## 8. 장애 양상과 경계 조건
+
+사이드카가 끼면 증상과 원인의 위치가 어긋나는 경우가 있다.
+
+| 증상 | 원인 | 확인 지점 |
+|---|---|---|
+| 앱이 안 뜨고 Pod가 `Init:1/2`에 머문다 | 사이드카의 startup probe가 계속 실패해 started가 오지 않는다 | `kubectl describe pod`의 Unhealthy 이벤트, 사이드카 재시작 횟수, `initContainerStatuses[].started` |
+| 로그 수집기가 마지막 로그를 놓친다 | 메인이 유예 시간을 거의 다 써서 사이드카가 SIGKILL된다 | 유예 시간, 메인의 preStop 길이 |
+| 앱은 정상인데 트래픽이 안 온다 | 사이드카 readiness 실패로 Pod가 Ready가 아니다 | Pod의 Ready 조건, EndpointSlice |
+| kubelet이 재시작됐다 | 런타임의 실제 컨테이너 상태를 다시 읽어 이어 간다 | 이미 started인 사이드카는 다시 띄우지 않는다 |
+
+첫 번째 행이 가장 헷갈린다. 증상은 "앱이 안 뜬다"인데 원인은 사이드카에 있다. kubelet이 사이드카의 started를 기다리는 동안에는 메인 컨테이너가 아예 만들어지지 않으므로, 앱 로그를 아무리 찾아도 아무것도 없다.
+
+그 밖의 경계 조건도 알아 둘 만하다. 사이드카의 이미지를 바꾸면 Pod가 재시작되는 것이 아니라 그 컨테이너만 재시작된다. 네트워크는 일반 init도 메인과 공유하지만, 일반 init은 메인이 뜨기 전에 끝나므로 데이터를 한 방향으로만 넘길 수 있다(예: emptyDir에 파일을 남긴다). 사이드카는 메인과 동시에 살아 있으므로 localhost로 서로 직접 통신할 수 있다.
+
+## 결론
+
+네이티브 사이드카는 init 컨테이너에 `restartPolicy: Always` 한 줄을 붙여 사이드카에 순서를 준 기능이다. 시작은 선언 순서대로 각자 started까지만 기다리고, 종료는 메인이 멈춘 뒤 역순이며, Job 완료는 메인만 본다. 이 순서는 런타임이 아니라 kubelet이 들고 있다.
+
+시작이 위상 순서이고 종료가 그 역순이라는 구조는 의존성 그래프의 처리 순서와 같다. 의존성 순서를 다루는 방법은 [DFS와 위상 정렬](/posts/cs/algorithm/dfs-topological-sort/)에서 더 자세히 볼 수 있다.
+
+다음 글은 롤링 업데이트에서 ReplicaSet이 교체되는 과정을 다루는 [Deployment 롤링 업데이트](/posts/dev/kubernetes/deployment-rolling-update/)다.
+
+## 출처
+
+- [Sidecar Containers | Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/)
+- [Init Containers | Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/init-containers/)
+- [Pod Lifecycle | Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/)
+- [Kubernetes v1.28: Introducing native sidecar containers](https://kubernetes.io/blog/2023/08/25/native-sidecar-containers/)
+- [KEP-753 Sidecar Containers](https://www.kubernetes.dev/resources/keps/753/)

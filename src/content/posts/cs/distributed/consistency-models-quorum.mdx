@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T06:13:00.000Z
+modDatetime: 2026-11-29T12:45:00.000Z
 title: "일관성 모델과 쿼럼: R+W>N이 선형화를 보장하지 않는 이유"
 featured: false
 draft: false
@@ -14,6 +15,16 @@ description: N=3, W=2, R=2 쿼럼에서 값이 시간을 거슬러 보이는 타
 ## 개요
 
 [앞 글](/posts/cs/distributed/replication-cap-pacelc/)에서 데이터를 여러 복제본(replica)에 두는 방법과, 리더 없이 N개 중 W개에 쓰고 R개에서 읽는 쿼럼(quorum) 방식을 봤다. 흔히 $R + W > N$이면 "항상 최신 값을 읽는다", 곧 강한 일관성이라고 말한다.
+
+세 글자의 뜻은 다음과 같다.
+
+| 기호 | 뜻 | N=3, W=2, R=2일 때 |
+|---|---|---|
+| N | 데이터 하나를 저장하는 복제본 수 | 복제본 3개에 저장한다 |
+| W | 쓰기를 "성공"으로 치려면 확인(ack)을 받아야 하는 복제본 수 | 2개가 저장했다고 답하면 쓰기 완료 |
+| R | 읽을 때 응답을 모으는 복제본 수 | 2개에게 물어 그중 최신 값을 고른다 |
+
+$R + W > N$이면 쓰기를 확인한 복제본 묶음과 읽기가 묻는 복제본 묶음이 적어도 하나는 겹친다. 완료된 쓰기를 읽기가 놓치지 않는다는 주장의 근거가 이것이다. 자세한 원리는 3절에서 본다.
 
 이 글은 그 말이 어디까지 맞는지 따진다. 답할 질문은 두 가지다.
 
@@ -242,7 +253,7 @@ C2가 끝나는 순간 1은 이미 두 노드에 있다. 그 뒤의 어떤 읽�
 - **블라인드 쓰기만 된다.** ABD가 선형화하는 것은 이전 값과 상관없이 덮어쓰는 블라인드 쓰기(blind write)와 읽기다. 동시에 쓴 값 중 하나는 조용히 버려진다.
 - **CAS는 안 된다.** 비교 후 교환(compare-and-swap, CAS)은 "현재 값이 A일 때만 B로 바꾼다"는 연산이다. 복제본마다 연산을 보는 순서가 다르면 같은 CAS가 어떤 곳에서는 성공하고 어떤 곳에서는 실패한다. Kleppmann의 노트는 ABD로는 CAS를 구현할 수 없고, 전체 순서 브로드캐스트(total order broadcast), 곧 합의가 필요하다고 정리한다.
 
-합의 알고리즘은 [다음 글의 Raft](/posts/cs/distributed/raft-consensus/)에서 다룬다. Cassandra의 경량 트랜잭션(lightweight transaction)도 CAS를 위해 Paxos를 쓴다.
+합의 알고리즘은 [Raft 글](/posts/cs/distributed/raft-consensus/)에서 다룬다. Cassandra의 경량 트랜잭션(lightweight transaction)도 CAS를 위해 Paxos를 쓴다.
 
 ---
 
@@ -269,7 +280,7 @@ LWW가 실제로 얼마나 잃는지는 Kyle Kingsbury(aphyr)의 Jepsen Cassandr
 
 ---
 
-## 8. 트레이드오프 정리
+## 8. 트레이드오프 정리와 실제 시스템: etcd와 Kubernetes
 
 | 방식 | 보장 | 얻는 것 | 잃는 것 |
 | --- | --- | --- | --- |
@@ -282,6 +293,39 @@ LWW가 실제로 얼마나 잃는지는 Kyle Kingsbury(aphyr)의 Jepsen Cassandr
 
 이 선택은 [앞 글](/posts/cs/distributed/replication-cap-pacelc/)의 PACELC와 같은 축 위에 있다. 분할 중에는 가용성과 일관성 사이에서, 분할이 없을 때는 지연과 일관성 사이에서 고른다. R과 W는 그 축 위의 위치를 정하는 손잡이다.
 
+표의 합의 기반 줄과 나머지 줄 사이의 선택은 Kubernetes의 저장소 etcd와 API 서버에서 그대로 보인다. etcd는 Raft 합의 위에서 동작한다([etcd와 Raft 글](/posts/dev/kubernetes/etcd-raft-revision-compaction/)). Raft는 리더가 순서를 정하고 과반이 로그를 복제하므로 쿼럼 읽기·쓰기의 틈이 없는 쪽에 속한다. 그래도 읽기를 어디서 처리하느냐에 따라 보장이 갈린다.
+
+etcd 문서는 일관성 모드를 둘로 나눈다. 기본 모드는 선형화 가능한 읽기이고, 그 요청은 Raft 합의 과정을 거치므로 비용이 든다. 지연과 처리량을 위해 읽기를 **serializable**로 설정하면 쿼럼 기준으로 낡은 데이터를 줄 수 있는 대신 합의 의존이 사라진다. 이 serializable은 2절의 직렬화 가능성(트랜잭션 모델)과 이름만 같고, 합의를 거치지 않는 읽기 모드를 가리키는 etcd의 용어다. 또 etcd는 watch에는 선형화를 보장하지 않으므로 사용자가 이벤트의 revision을 확인해야 한다고 적는다.
+
+Kubernetes API 서버는 이 선택을 `resourceVersion` 파라미터로 클라이언트에게 노출한다. 여기서 watch 캐시는 API 서버가 etcd의 상태를 watch로 받아 메모리에 비춰 둔 사본이다. `limit` 없는 list 기준의 의미는 아래와 같다(`limit`을 주면 0이 아닌 값은 Exact로 바뀐다). resourceVersion 자체는 [resourceVersion 글](/posts/dev/kubernetes/resourceversion-optimistic-concurrency/)에서 다룬다.
+
+| resourceVersion | 의미 | 3\~6절의 대응 |
+| --- | --- | --- |
+| 비움 | 가장 최신(Most Recent). 일관된 읽기여야 하며, 원래 정의는 etcd 쿼럼 읽기다 | 선형화 가능한 읽기 |
+| `"0"` | 아무 버전이나(Any). 항상 watch 캐시에서 준다 | 낡을 수 있는 읽기 |
+| 0이 아닌 값 | 그 버전 이상(Not older than). watch 캐시에서 준다 | 지나간 값으로는 되돌아가지 않는다 |
+
+Kubernetes 문서는 강한 일관성이 필요하지 않다면 `resourceVersionMatch=NotOlderThan`과 알려진 resourceVersion을 쓰는 편이 성능과 확장성에 낫다고 안내한다. 비워 두면 쿼럼 읽기가 필요하기 때문이다. 4절의 값 역행이 막히는 원리도 이 세 번째 줄에서 볼 수 있다. 클라이언트가 본 버전을 기억해 두었다가 그 버전 이상만 요구하면, "1을 본 뒤 0을 보는" 일을 클라이언트 쪽에서 막을 수 있다.
+
+```
+client LIST
+   |
+   +-- resourceVersion unset ---> most recent   (etcd quorum read, or watch cache
+   |                                             after progress check, v1.31+)
+   |
+   +-- resourceVersion="0" -----> watch cache   (any, may be stale)
+   |
+   +-- resourceVersion=N -------> watch cache   (not older than N)
+```
+
+일관성을 비싸게 사는 읽기와 싸게 사는 읽기가 함께 있는 셈이다. 대규모 클러스터가 비용이 큰 쪽을 피하려는 이유가 위에서 본 "지연 대 일관성" 축과 같다.
+
+한편 "가장 최신" 읽기의 비용도 줄었다. `ConsistentListFromCache` 기능 게이트는 API 서버가 etcd에 진행 알림(progress notification)을 요청해 watch 캐시가 etcd를 따라잡았음을 확인한 뒤, 일관된 LIST를 캐시에서 바로 서비스하게 한다. Alpha 1.28, Beta 1.31(이때부터 기본 켜짐)을 거쳐 v1.34에서 Stable이 됐다. etcd v3.4.31+ 또는 v3.5.13+가 필요하고, 그보다 오래된 etcd면 자동으로 etcd 읽기로 돌아간다. 그래서 위 문서의 "비워 두면 쿼럼 읽기가 필요하다"는 안내는 이 기능이 없을 때의 비용 설명으로 읽는 편이 정확하다.
+
+etcd를 대상으로 한 Jepsen 분석(etcd 3.4.3)도 같은 교훈을 준다. etcd 팀의 정리에 따르면 Jepsen은 키-값 연산과 트랜잭션을 strict serializable로 보는 용어를 쓰도록 문서를 고치길 권했고, etcd 락 문서는 오해를 부른다고 지적했다. 대기 중인 락 요청이 반환되기 전에 소유 여부를 확인하지 않던 구현 버그도 함께 보고됐고, 같은 글의 표에서 수정됨으로 기록돼 있다.
+
+etcd 락이 안전하게 보장하는 것은 etcd 키 공간 안과 revision 검사를 쓰는 트랜잭션에서의 상호 배제까지다. 락 보유자가 멈추거나 연결이 끊긴 사이 락이 넘어가면, revision 검사(etcd에서의 fencing token) 없이 외부 자원에 접근하는 옛 보유자가 새 보유자와 동시에 쓸 수 있다. 저장소가 선형화 가능하다는 사실과, 그 위에 만든 락이 외부 자원을 보호한다는 사실은 별개다. fencing token은 [분산 락 글](/posts/cs/distributed/distributed-lock-fencing-token/)에서 자세히 다룬다.
+
 ---
 
 ## 결론
@@ -290,6 +334,9 @@ LWW가 실제로 얼마나 잃는지는 Kyle Kingsbury(aphyr)의 Jepsen Cassandr
 - $R + W > N$이 보장하는 것은 "완료된 쓰기를 그 뒤의 읽기가 본다"까지다. 진행 중이거나 모호하게 실패한 쓰기에 대해서는 약속이 없다.
 - N=3, W=2, R=2에서도 한 읽기가 1을 본 뒤 다음 읽기가 0을 보는 값 역행이 생긴다. 장애 없이 네트워크 지연만으로 생긴다.
 - 읽기가 값을 돌려주기 전에 쿼럼에 다시 써 두면(ABD) 읽기와 블라인드 쓰기는 선형화된다. CAS까지 필요하면 합의가 있어야 한다.
+- etcd와 Kubernetes API 서버는 같은 구분을 노출한다. etcd 읽기는 기본이 선형화이고 serializable 옵션은 낡을 수 있으며, API 서버는 resourceVersion을 비우면 가장 최신(일관된 읽기), `"0"`이면 아무 버전이나로 해석한다.
+
+다음 글 [장애 감지기](/posts/cs/distributed/failure-detectors/)에서는 이런 시스템이 "노드가 죽었다"를 어떻게 판단하는지, 왜 그 판단이 확실할 수 없는지 다룬다.
 
 ---
 
@@ -302,4 +349,8 @@ LWW가 실제로 얼마나 잃는지는 Kyle Kingsbury(aphyr)의 Jepsen Cassandr
 - [Martin Kleppmann — Distributed Systems lecture notes, University of Cambridge 2021/22 (7.2 Linearizability)](https://www.cl.cam.ac.uk/teaching/2122/ConcDisSys/dist-sys-notes.pdf)
 - [Martin Kleppmann — Please stop calling databases CP or AP (2015)](https://martin.kleppmann.com/2015/05/11/please-stop-calling-databases-cp-or-ap.html)
 - [Kyle Kingsbury (aphyr) — Jepsen: Cassandra](https://aphyr.com/posts/294-jepsen-cassandra)
+- [etcd — API guarantees](https://etcd.io/docs/latest/learning/api_guarantees/)
+- [etcd 블로그 — Jepsen etcd 3.4.3 결과](https://etcd.io/blog/jepsen-343-results/)
+- [Kubernetes — API Concepts: Semantics for get and list](https://kubernetes.io/docs/reference/using-api/api-concepts/)
+- [Kubernetes — Feature Gates (ConsistentListFromCache)](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/)
 - [DeCandia et al., Dynamo: Amazon's Highly Available Key-value Store (SOSP 2007)](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf)

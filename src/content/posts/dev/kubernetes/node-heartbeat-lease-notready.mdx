@@ -1,0 +1,272 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:25:00.000Z
+title: "노드 하트비트(Lease)와 NotReady 판정"
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - lease
+  - node
+  - failure-detection
+description: kubelet이 Lease를 10초마다 갱신하고 컨트롤러가 그 끊김을 보고 노드를 Unknown, taint, Pod 삭제 순으로 처리하는 과정과, 기본값으로 약 6분이 걸리는 이유를 정리한다.
+---
+
+## 개요
+
+컨트롤 플레인은 노드 안을 직접 들여다볼 수 없다. 노드가 죽었는지 확인하려면 노드 쪽이 "나 살아 있음"을 계속 알려 주고, 그 신호가 끊긴 것을 보고 추정하는 수밖에 없다. 이 신호가 노드 하트비트(node heartbeat)다.
+
+이 메커니즘이 없으면 죽은 노드의 Pod는 계속 Ready로 남는다. Service 트래픽은 죽은 Pod로 흘러 들어가고, 스케줄러는 죽은 노드에 새 Pod를 배치하며, Deployment는 사라진 Pod를 대체하지 않는다.
+
+이 글은 하트비트가 어떤 오브젝트로 전달되는지, 누가 언제 "죽었다"고 판정하는지, 판정 뒤 Pod가 다른 노드에서 다시 뜨기까지 왜 기본값으로 6분 가까이 걸리는지를 따라간다.
+
+- 컴포넌트가 서로 직접 부르지 않고 API 서버에 저장된 오브젝트로 일을 넘기는 방식은 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)에서 다뤘다.
+- node lifecycle 컨트롤러도 [컨트롤러의 내부: informer, workqueue, reconcile](/posts/dev/kubernetes/controller-informer-workqueue/)에서 본 구조로 동작한다.
+- 바로 앞 글 [requests와 limits, QoS 클래스, cgroup](/posts/dev/kubernetes/requests-limits-qos-cgroup/)에서 본 노드 자원 압박은 이 글 끝의 하트비트 지연(flapping)과 이어진다.
+- 이 글의 명령은 [전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/) 글에서 만든 kind 클러스터(워커 노드 `lab-worker`, `lab-worker2`)의 `lab` 네임스페이스를 기준으로 한다. 예시 워크로드는 `app=web-default` 라벨을 단 Deployment다.
+- 일반론으로서의 장애 감지는 [분산 시스템의 장애 감지기](/posts/cs/distributed/failure-detectors/)에 따로 정리했다.
+
+기본값과 동작은 kubernetes.io 문서(최신 v1.37)와 KEP-589를 기준으로 확인했다.
+
+---
+
+## 1. 왜 하트비트가 필요한가
+
+노드는 전원이 나가거나 커널 패닉이 나거나 네트워크에서 끊길 수 있다. 컨트롤 플레인이 알 수 있는 것은 "마지막으로 신호를 받은 시각"뿐이다.
+
+핵심 아이디어는 한 문장이다. 노드 쪽(kubelet)이 주기적으로 기록을 남기고, 컨트롤러는 그 기록이 멈춘 것을 관측해 노드 상태를 추정한다.
+
+따라서 이 판정은 사실이 아니라 추정이다. 신호가 끊긴 원인이 노드 전체의 죽음인지, kubelet 프로세스만의 문제인지, 노드와 API 서버 사이 네트워크 단절인지 컨트롤 플레인은 구분하지 못한다. 이 구분 불가능성은 [분산 시스템의 장애 감지기](/posts/cs/distributed/failure-detectors/)에서 설명한 장애 감지기의 근본 한계이고, 이 글 뒤쪽의 문제는 대부분 여기서 나온다.
+
+등장하는 컴포넌트는 다음과 같다.
+
+| 컴포넌트 | 역할 | 바꾸는 것 |
+|---|---|---|
+| kubelet | 하트비트를 보내는 쪽 | Lease의 renewTime, Node status |
+| node lifecycle 컨트롤러 | 끊긴 노드를 판정 | Node condition, taint, Pod Ready 조건 |
+| taint eviction 컨트롤러 | taint를 못 견디는 Pod를 삭제 | Pod의 deletionTimestamp |
+| DefaultTolerationSeconds 어드미션 플러그인 | Pod 생성 시 기본 toleration을 추가 | Pod spec.tolerations |
+| endpointslice, replicaset 컨트롤러, 스케줄러 | 판정 결과에 반응 | EndpointSlice, 대체 Pod, 배치 |
+
+두 컨트롤러는 모두 kube-controller-manager 안에서 돈다. 두 컨트롤러가 분리된 것은 v1.29 이후라고 문서에 적혀 있다.
+
+---
+
+## 2. Lease: 작은 오브젝트로 "살아 있음"을 보낸다
+
+Lease는 `coordination.k8s.io` API 그룹의 작은 오브젝트다. 핵심 필드는 세 개다.
+
+- `holderIdentity`: 누가 잡고 있는가
+- `leaseDurationSeconds`: 유효 기간
+- `renewTime`: 마지막 갱신 시각
+
+노드마다 `kube-node-lease` 네임스페이스에 노드 이름과 같은 Lease가 하나씩 있다. kubelet의 하트비트 한 번은 이 Lease의 `spec.renewTime`을 고치는 update 요청 한 번이다. Lease는 컨트롤 플레인 컴포넌트의 리더 선출에도 쓰인다. 시간 제한이 있는 락과 같은 모양이라는 점은 [분산 락과 fencing token](/posts/cs/distributed/distributed-lock-fencing-token/)에서 본 개념과 이어진다.
+
+kubelet 설정 기준으로 기본값은 다음과 같다.
+
+| 항목 | 기본값 | 의미 |
+|---|---|---|
+| nodeLeaseDurationSeconds | 40 | Lease에 적는 유효 기간 |
+| Lease 갱신 주기 | 10초 | kubelet 설정 문서 기준 고정 주기 |
+| nodeStatusUpdateFrequency | 10초 | 노드 상태를 계산하는 주기 |
+| nodeStatusReportFrequency | 5분 | 상태가 안 바뀌어도 Node status를 보고하는 최대 간격 |
+
+아래 명령으로 평상시 하트비트를 눈으로 볼 수 있다.
+
+```bash
+kubectl -n kube-node-lease get lease -w \
+  -o custom-columns=NAME:.metadata.name,DUR:.spec.leaseDurationSeconds,RENEW:.spec.renewTime
+```
+
+노드마다 `renewTime`이 10초 안팎 간격으로 계속 바뀌는 것이 보인다. 반면 `kubectl get node lab-worker -o json`의 condition에 있는 `lastHeartbeatTime`은 1분 뒤에 봐도 대개 그대로다. 살아 있음은 Lease로 봐야 한다는 뜻이다.
+
+---
+
+## 3. 하트비트를 둘로 나눈 이유
+
+예전 kubelet은 Node 오브젝트의 status를 10초마다 통째로 갱신했다. Node 오브젝트는 이미지 목록, 마운트된 볼륨 정보 등으로 커진다. KEP-589는 이것이 15KB를 쉽게 넘는다고 적는다. 네트워크로는 작은 패치만 보내도 etcd에는 오브젝트 전체가 저장되므로, 쓰기량이 클러스터 크기에 비례해 커졌다. KEP는 2000노드가 넘는 클러스터에서 etcd DB 크기 한도에 걸려 etcd가 "alert mode"에 들어가 쓰기를 받지 않는 일이 있었다고 기록한다.
+
+해결은 역할을 나누는 것이었다.
+
+```text
+  Before (single heartbeat)         After (KEP-589)
+  -------------------------         ---------------------------------
+  Node status (big, ~15KB+)         Lease      (tiny)  every ~10 s
+    every 10 s  ----> etcd            -> "I am alive"
+                                    Node status (big)  on change,
+                                      or every 5 min
+                                      -> "detailed state"
+```
+
+KEP-589는 5000노드 클러스터에서 etcd 쓰기 처리량이 분당 150MB에서 30MB로 줄어든다고 추정한다. 이 기능은 v1.14에서 beta로 들어갔고 v1.17에서 GA를 목표로 했다. 위 수치는 KEP 본문이 제시한 추정치라는 점에 유의한다.
+
+이 설계의 부작용은 하나다. condition의 `lastHeartbeatTime`만 보고 "5분 동안 신호가 없다"고 오해하기 쉽다는 점이다. 노드가 살아 있는지는 항상 Lease의 `renewTime`으로 판단한다.
+
+---
+
+## 4. 판정: 50초 안에 갱신이 없으면 Unknown
+
+node lifecycle 컨트롤러는 `--node-monitor-period`(기본 5초)마다 모든 노드를 검사한다. 마지막 갱신을 본 뒤 `--node-monitor-grace-period`(기본 50초) 안에 새 갱신이 없으면, 노드의 Ready condition을 Unknown으로 바꾼다. 문서의 정의대로 Unknown은 "컨트롤러가 마지막 grace period 동안 노드에서 소식을 듣지 못했다"는 뜻이다.
+
+두 상태는 다르다.
+
+- Ready=False: kubelet이 살아서 "나는 상태가 나쁘다"고 직접 보고한 경우다. 컨테이너 런타임 장애 등이 해당한다. taint는 `node.kubernetes.io/not-ready`가 붙는다.
+- Ready=Unknown: 아무 소식이 없다. taint는 `node.kubernetes.io/unreachable`이 붙는다.
+
+`kubectl get nodes`의 STATUS 열은 두 경우 모두 `NotReady`로 보여 준다. 제목의 NotReady는 이 표시를 가리키고, 둘을 구분하려면 Ready condition의 status 값(False 또는 Unknown)을 봐야 한다.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Ready: kubelet renews Lease
+    Ready --> Unknown: no update for 50s
+    Ready --> NotReady: kubelet reports Ready False
+    Unknown --> Ready: kubelet comes back
+    NotReady --> Ready: problem fixed
+    Unknown --> Unknown: taint, Pod Ready False
+```
+
+판정을 이 값 하나로 하는 이유는 노드와 컨트롤러가 서로를 직접 부르지 않기 때문이다. kubelet은 컨트롤러를 호출하지 않고, 컨트롤러도 노드에 ping을 보내지 않는다. 둘 사이의 계약은 API 서버에 저장된 Lease 필드 하나다.
+
+이 구조의 결과로, kubelet에서 API 서버로 가는 경로만 끊겨도 노드 자체는 멀쩡한데 죽은 것으로 보인다.
+
+현재 문서의 기본값은 50초다. KEP-589가 쓰인 시점의 기본값은 40초였다.
+
+---
+
+## 5. 판정의 전파: taint, Pod Ready, 엔드포인트
+
+Unknown 판정 직후 컨트롤러가 하는 일은 세 가지다.
+
+1. Node에 `node.kubernetes.io/unreachable:NoExecute` taint를 붙인다. 같은 키의 NoSchedule taint도 붙어 스케줄러가 이 노드에 새 Pod를 배치하지 않는다.
+2. 그 노드에 있는 Pod들의 Ready 조건을 False로 바꾼다.
+3. 이를 본 endpointslice 컨트롤러가 그 Pod를 Ready 엔드포인트에서 빼고, kube-proxy가 규칙을 갱신한다.
+
+```mermaid
+sequenceDiagram
+    participant K as kubelet
+    participant A as kube-apiserver
+    participant N as node lifecycle controller
+    participant E as endpointslice controller
+    K->>A: update Lease renewTime (every 10s)
+    Note over K,A: kubelet stops here
+    N->>A: watch Node and Lease
+    N->>A: Ready = Unknown after 50s
+    N->>A: add taint unreachable NoExecute
+    N->>A: set Pod Ready = False
+    A-->>E: watch event
+    E->>A: remove Pod from ready endpoints
+```
+
+여기까지가 약 50초다. 이 50초 동안 들어온 요청은 죽었거나 끊긴 Pod로 갈 수 있다. grace period를 줄이면 이 손실 시간은 줄지만, 일시적인 네트워크 순단이나 apiserver 지연에도 노드가 Unknown이 되는 오탐이 늘어난다. 반대로 늘리면 오탐은 줄고 트래픽 손실 시간이 길어진다.
+
+---
+
+## 6. Pod 삭제까지 300초: tolerationSeconds
+
+taint가 붙었다고 Pod가 바로 사라지지는 않는다. NoExecute taint는 견디지 못하는 Pod를 즉시 쫓아내지만, 쿠버네티스는 Pod 생성 시 DefaultTolerationSeconds 어드미션 플러그인으로 not-ready와 unreachable에 대한 toleration을 `tolerationSeconds=300`으로 자동 추가한다. 사용자나 컨트롤러가 직접 같은 키의 toleration을 적었다면 그 값이 우선한다. 공식 문서도 이 자동 toleration 때문에 Pod가 문제 감지 후 5분간 노드에 묶여 있다고 설명한다.
+
+taint eviction 컨트롤러가 taint가 붙은 시점부터 이 시간을 재다가, 지나면 Pod를 삭제한다. DaemonSet Pod는 tolerationSeconds 없이 이 taint들을 견디도록 만들어져 축출되지 않는다.
+
+전체 시간은 두 구간의 합이다.
+
+$$
+T_{total} \approx \underbrace{50\text{ s}}_{\text{grace period}} + \underbrace{300\text{ s}}_{\text{tolerationSeconds}} = 350\text{ s}
+$$
+
+여기에 5초 검사 주기와 스케줄링, 이미지 풀 시간이 더해져 체감으로는 약 6분이다. 타임라인은 다음과 같다.
+
+```text
+t=0s        t=50s                             t=350s
+|-----------|---------------------------------|----------------->
+ last Lease   Ready -> Unknown                  Pod deleted
+ renewal      taint unreachable:NoExecute       (TaintManagerEviction)
+              Pod Ready=False                   replacement Pod created
+              out of EndpointSlice              on another node
+
+ [ traffic may still reach the node ]
+              [ Pod stays bound, tolerating the taint ]
+```
+
+tolerationSeconds를 짧게 주면 상태 없는 서비스는 더 빨리 재배치되지만, 짧은 순단에도 Pod가 다시 만들어져 캐시가 날아가고 같은 일을 하는 Pod가 둘이 될 위험이 커진다.
+
+Pod의 실제 toleration은 다음 명령으로 확인할 수 있다.
+
+```bash
+kubectl -n lab get pod -l app=web-default -o jsonpath='{.items[0].spec.tolerations}' | jq
+```
+
+매니페스트에 적지 않은 `tolerationSeconds: 300` 두 항목이 보이는데, 어드미션이 넣은 것이다.
+
+---
+
+## 7. 삭제된 Pod는 Terminating에 걸린다
+
+taint eviction이 Pod를 "삭제"한다는 것은 deletionTimestamp를 찍는다는 뜻이다. 컨테이너를 멈추고 삭제를 마무리해야 할 kubelet이 응답하지 않으므로 Pod는 Terminating에 머문다. 삭제 절차 자체는 [ownerReference, finalizer, 가비지 컬렉션](/posts/dev/kubernetes/ownerreference-finalizer-gc/)에서 설명한 구조와 같다.
+
+그다음은 컨트롤러 종류에 따라 갈린다.
+
+- ReplicaSet 계열: 삭제 중인 Pod를 활성 수에서 빼므로 곧바로 다른 노드에 대체 Pod를 만든다.
+- StatefulSet: 같은 이름의 Pod를 두 개 둘 수 없다. 옛 Pod가 실제로 사라질 때까지 기다리므로 사람이 강제 삭제하거나, 노드가 확실히 꺼졌다면 `node.kubernetes.io/out-of-service` taint를 붙여야 진행된다. 이 non-graceful node shutdown 처리는 v1.28부터 stable이다.
+
+StatefulSet의 대기는 "의심되는 노드가 아직 쓰고 있을지 모른다"는 이유로 확실해지기 전에는 대체를 만들지 않는 보수적 선택이다. 외부 자원에 쓰는 워크로드에 fencing이 필요한 이유와 같다. 자세한 내용은 [분산 락과 fencing token](/posts/cs/distributed/distributed-lock-fencing-token/)을 본다.
+
+가장 중요한 사실은 판정이 컨트롤 플레인의 생각일 뿐이라는 점이다. kubelet을 멈추기만 한 노드에서는 컨테이너가 계속 돌고 있다. 직접 확인하려면 kubelet만 멈춘다.
+
+```bash
+docker exec lab-worker systemctl stop kubelet
+# about 50s later
+kubectl get nodes
+kubectl get node lab-worker -o jsonpath='{.spec.taints}' | jq
+```
+
+노드는 NotReady로 표시되고 `unreachable` taint가 보이지만, 노드 안에서 `crictl ps`를 하면 컨테이너는 계속 Running이다. 다시 켜면 상태가 돌아온다.
+
+```bash
+docker exec lab-worker systemctl start kubelet
+```
+
+복귀한 kubelet은 API 서버에서 자기 노드의 Pod 목록을 다시 받아, 이미 삭제된 Pod의 컨테이너를 멈추고 Terminating을 해소한다. 그 사이 같은 일을 하는 Pod가 두 벌 존재한다. 큐 소비자나 배치 작업이라면 중복 처리가 일어날 수 있으므로, 멱등성이 필요하다.
+
+---
+
+## 8. 모든 노드가 죽은 것처럼 보일 때: 존 단위 보호
+
+모든 노드가 한꺼번에 Unknown이 되면 노드가 아니라 컨트롤 플레인 쪽 네트워크가 끊겼을 가능성이 더 높다. 이때 전부 축출하면 멀쩡한 워크로드를 스스로 지우게 된다. 그래서 컨트롤러는 존(zone)마다 비정상 노드 비율에 따라 축출 속도를 조절한다.
+
+```mermaid
+flowchart TD
+    A[Zone unhealthy ratio] --> B{ratio at least 0.55}
+    B -- no --> C[Normal: 0.1 node per second]
+    B -- yes --> D{cluster size 50 or less}
+    D -- yes --> E[Eviction stopped]
+    D -- no --> F[Reduced: 0.01 node per second]
+```
+
+기본값은 각각 `--node-eviction-rate` 0.1(10초에 노드 1개), `--unhealthy-zone-threshold` 0.55, `--secondary-node-eviction-rate` 0.01, `--large-cluster-size-threshold` 50이다. 존이 비정상으로 취급되려면 NotReady 노드가 최소 3개는 있어야 하고, 50이라는 크기 기준은 여러 존에 걸친 클러스터라면 존별 노드 수에 적용된다. 존이 하나뿐이면 클러스터 전체가 한 존이다. 공식 문서는 모든 존이 완전히 비정상이면 컨트롤러가 컨트롤 플레인 연결 문제로 보고 축출을 모두 멈춘다고 설명한다.
+
+이 보호는 양날이다. 컨트롤 플레인 네트워크 장애에서는 클러스터를 지키지만, 존이 하나뿐인 작은 클러스터에서 노드가 정말로 대량으로 죽었을 때는 복구가 늦어진다. 모든 노드가 NotReady인데 Pod가 하나도 축출되지 않는다면 버그가 아니라 의도된 동작이다.
+
+반대 방향의 증상도 같은 뿌리에서 나온다.
+
+- 노드 CPU나 메모리 압박으로 kubelet이 Lease를 제때 갱신하지 못하거나 apiserver 응답이 느리면, 노드가 살아 있는데도 Ready와 Unknown을 오가며(flapping) Pod가 엔드포인트에서 들락날락한다. 노드 자원 예약(kube-reserved, system-reserved)과 apiserver 상태부터 본다.
+
+---
+
+## 결론
+
+노드 장애 처리는 세 단계로 분리돼 있다. 첫째 kubelet이 Lease를 10초마다 갱신하고, 둘째 컨트롤러가 50초 동안 갱신이 없으면 Unknown과 taint로 판정하며, 셋째 taint eviction 컨트롤러가 기본 300초 뒤에 Pod를 삭제한다. 기본값으로 대체 Pod까지 약 6분이 걸리는 것은 이 두 대기 시간의 합이다.
+
+설계 원칙은 세 가지로 요약된다. 하트비트는 작은 Lease로, 상세 상태는 변화가 있을 때만 보내 etcd 부담을 줄였다. 판정은 추정이므로 오탐 비용이 큰 곳에서는 대기 시간(grace period, tolerationSeconds)을 길게 둔다. 판정이 흔들릴 때를 대비해 존 단위 속도 제한과 StatefulSet의 보수적 대체가 안전장치로 붙어 있다.
+
+다음 글에서는 스토리지로 넘어가 [PV/PVC 바인딩과 WaitForFirstConsumer](/posts/dev/kubernetes/pv-pvc-binding-wait-for-first-consumer/)를 본다.
+
+## 출처
+
+- [Nodes (Kubernetes concepts)](https://kubernetes.io/docs/concepts/architecture/nodes/)
+- [Node Status](https://kubernetes.io/docs/reference/node/node-status/)
+- [Leases](https://kubernetes.io/docs/concepts/architecture/leases/)
+- [Taints and Tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/)
+- [kube-controller-manager reference](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/)
+- [Kubelet Configuration (v1beta1)](https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/)
+- [Node Shutdown Handling](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/)
+- [KEP-589: Efficient Node Heartbeat](https://www.kubernetes.dev/resources/keps/589/)

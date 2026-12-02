@@ -1,0 +1,223 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:39:00.000Z
+title: "일관된 해싱: Ring, Rendezvous, Jump, Maglev와 bounded loads"
+featured: false
+draft: false
+tags:
+  - consistent-hashing
+  - distributed
+  - load-balancing
+  - sharding
+description: 서버 수가 바뀔 때 키 이동을 줄이는 일관된 해싱의 Ring, Rendezvous, Jump, Maglev, bounded loads를 조회 비용과 균형 기준으로 비교한다.
+---
+
+## 개요
+
+키를 여러 서버에 나눠 맡기는 일은 캐시 샤딩, 데이터 파티셔닝, 로드밸런서 어디에나 있다. 가장 쉬운 방법인 `hash(key) % N`은 서버 수 N이 바뀌는 순간 거의 모든 키의 담당을 바꿔 버린다. 일관된 해싱(consistent hashing)은 서버가 바뀌어도 이동하는 키를 최소로 줄이려는 알고리즘 가족이다.
+
+이 글은 앞선 [Raft 합의](/posts/cs/distributed/raft-consensus/)가 "누가 리더인가"를 정했다면, 여기서는 "이 키는 누가 맡는가"를 합의 없이 계산으로 정하는 방법을 본다. 같은 목표를 가진 다섯 방식(Ring, Rendezvous, Jump, Maglev, bounded loads)이 조회 비용, 메모리, 균형, 운영 제약에서 어떻게 다른지 순서대로 비교한다.
+
+## 1. 왜 hash % N은 안 되는가
+
+`hash(key) % N`은 구현이 한 줄이고 균형도 좋다. 문제는 N이 바뀔 때다. 서버가 4대에서 5대로 늘면 같은 키의 나머지가 달라진다.
+
+```text
+hash   : 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
+% 4    : 0 1 2 3 0 1 2 3 0 1  2  3  0  1  2  3  0  1  2  3
+% 5    : 0 1 2 3 4 0 1 2 3 4  0  1  2  3  4  0  1  2  3  4
+same?  : Y Y Y Y . . . . . .  .  .  .  .  .  .  .  .  .  .
+```
+
+해시 값 20개 중 담당이 그대로인 것은 앞의 4개뿐이다. 일반화하면 N대에서 N+1대로 늘 때 키의 $\frac{N}{N+1}$이 이동한다. 이상적인 이동량은 새 서버가 가져가야 할 몫인 $\frac{1}{N+1}$뿐이다.
+
+| N -> N+1 | modulo 이동 비율 | 이상적 이동 비율 |
+|---|---|---|
+| 4 -> 5 | 80% | 20% |
+| 9 -> 10 | 90% | 10% |
+| 99 -> 100 | 99% | 1% |
+
+서버가 많을수록 modulo는 더 나빠진다. 캐시라면 대부분의 요청이 miss가 되어 원본 DB로 쏟아지고(cache stampede), 샤딩이라면 대규모 데이터 이동이 생긴다. 일관된 해싱은 이 이동량을 $\frac{1}{N+1}$ 근처로 줄이는 것이 목표다.
+
+## 2. Hash ring: 원 위에 서버와 키를 함께 놓는다
+
+Karger 등이 1997년에 제안한 방식이다. 핵심 아이디어는 한 문장이다. 해시 공간을 원으로 보고 서버와 키를 같은 해시 함수로 원 위에 놓은 뒤, 키는 시계 방향으로 처음 만나는 서버가 맡는다.
+
+해시 공간을 0\~99로 줄인 장난감 예시로 보자. 서버 A, B, C를 각각 20, 50, 80에 놓았다.
+
+```text
+before (A@20, B@50, C@80)
+0         20             50             80        99
+|----A----|------B-------|------C-------|----A----|
+
+after  (D@65 added)
+0         20             50     65      80        99
+|----A----|------B-------|--D---|--C----|----A----|
+```
+
+위 그림은 각 구간의 주인을 적은 것이다. 키 51\~65는 원래 C가 맡았는데 D가 65에 들어오자 D로 넘어간다. 나머지 구간의 키는 담당이 그대로다. 서버가 빠질 때는 반대로 그 서버 구간이 다음 서버에 합쳐진다.
+
+조회는 서버 위치를 정렬해 둔 배열에서 이진 탐색을 한다. 아래는 의사코드다.
+
+```python
+ring = sorted((hash(f"{s}#{i}"), s) for s in servers for i in range(V))
+def pick(key):
+    h = hash(key)
+    i = bisect_left(ring, (h,))      # O(log(N*V))
+    return ring[i % len(ring)][1]    # 시계 방향 첫 서버
+```
+
+조회는 $O(\log(N \cdot V))$, 메모리는 $O(N \cdot V)$다. 여기서 V는 다음 절의 가상 노드 수다. 임의의 서버를 자유롭게 넣고 뺄 수 있어서 가장 널리 쓰인다.
+
+## 3. 가상 노드: 구간 편차를 줄인다
+
+서버를 원 위의 한 점에만 두면 구간 길이가 제각각이다. 해시 위치는 무작위이기 때문에 우연히 넓은 구간을 차지한 서버에 부하가 몰린다. Mirrokni 등의 논문 초록도 일관된 해싱의 부하 분산이 무작위 배정보다 나을 게 없어서, 서버와 클라이언트가 각각 $n$일 때 일부 서버가 $\Theta(\log n / \log\log n)$ 정도의 클라이언트를 받는다고 지적한다.
+
+가상 노드(virtual node, vnode)는 서버 하나를 원 위 V개 지점에 흩뿌리는 방법이다. 구간이 잘게 쪼개져 큰수의 법칙으로 서버별 몫이 평균에 가까워진다. 서버가 빠졌을 때 그 부하가 한 서버가 아니라 여러 서버로 퍼지는 효과도 있다.
+
+```text
+V = 1  (one point per server)        V = 3  (three points per server)
+
+|--A--------|-B-|----C-----|         |A|-B-|C|A|--B--|C|-A-|B|--C--|
+ A owns big arc, B owns tiny arc      each server owns many small arcs
+```
+
+Envoy의 `ring_hash` 문서는 가중치가 1:2인 두 호스트를 3개 항목만으로 배치하면 해시가 우연히 가까워 원하는 비율이 나오지 않으므로, 호스트당 100개와 200개처럼 항목 수를 늘려 분포를 맞추라고 설명한다. 대가는 메모리와 정렬 배열의 크기다. vnode가 너무 적으면 균형이 나빠지고, 그 상태에서 서버 하나가 죽으면 그 구간 전체가 다음 서버 하나에 몰려 연쇄 장애로 번질 수 있다.
+
+## 4. Rendezvous: 키마다 모든 서버와 점수를 겨룬다
+
+Thaler와 Ravishankar의 방식이다. 이름은 HRW(Highest Random Weight)라고도 한다. 핵심 아이디어는 한 문장이다. 키마다 모든 서버에 대해 `hash(key, server)` 점수를 매기고 가장 높은 서버를 고른다.
+
+```python
+def pick(key, servers):
+    return max(servers, key=lambda s: hash(key, s.name))   # O(N)
+```
+
+점수는 같은 키에 대해 서버마다 독립적으로 결정되므로 링 같은 자료구조가 필요 없다. 서버 목록만 있으면 된다. 아래 숫자는 설명을 위한 예시다.
+
+| 키 | A 점수 | B 점수 | C 점수 | 담당 | B 제거 시 | D 추가 시 D 점수 | D 추가 시 담당 |
+|---|---|---|---|---|---|---|---|
+| k1 | 7421 | 9150 | 3306 | B | A | 9800 | D |
+| k2 | 8800 | 2100 | 5400 | A | A | 4100 | A |
+| k3 | 1200 | 3300 | 9900 | C | C | 6200 | C |
+
+서버가 빠지면 그 서버가 1순위였던 키(k1)만 2순위 서버로 옮겨 간다. 새 서버가 들어오면 새 서버 점수가 가장 높은 키(k1)만 가져온다. 이동량이 이상적인 수준이고, 모든 서버를 평등하게 다루므로 균형도 좋다. 단점은 조회마다 서버 수만큼 해시를 계산하는 $O(N)$이라 N이 크면 비싸다는 점이다.
+
+## 5. Jump: 저장 공간 없이 몇 줄로
+
+Lamping과 Veach(2014)의 jump consistent hash는 논문 초록에서 약 5줄의 코드로 표현되고, 저장 공간이 필요 없으며, Karger 등의 알고리즘보다 빠르고 키 공간과 작업량을 더 고르게 나눈다고 소개된다. 핵심 아이디어는 한 문장이다. 버킷 수를 1부터 N까지 늘려 가면서 키가 새 버킷으로 점프할지를 난수로 정한다.
+
+```cpp
+int32_t JumpConsistentHash(uint64_t key, int32_t num_buckets) {
+    int64_t b = -1, j = 0;
+    while (j < num_buckets) {
+        b = j;
+        key = key * 2862933555777941757ULL + 1;
+        j = (b + 1) * (double(1LL << 31) / double((key >> 33) + 1));
+    }
+    return b;
+}
+```
+
+버킷이 N개에서 N+1개로 늘 때 각 키는 확률 $\frac{1}{N+1}$로 새 버킷으로만 이동하고 기존 버킷끼리는 바뀌지 않는다. 그래서 이동량이 이상적이다.
+
+```mermaid
+flowchart LR
+    A[key] --> B[jump key, N]
+    B --> C[bucket 0 to N-1]
+    C --> D[서버 이름 목록의 인덱스로 사용]
+    D --> E[번호 끝에서만 늘리고 줄인다]
+```
+
+한계도 같은 초록에 적혀 있다. 버킷이 순차 번호여야 한다. 그래서 중간의 서버를 임의로 빼는 모델이 아니라 번호 끝에서 늘리고 줄이는 모델이고, 논문은 분산 웹 캐싱보다 데이터 저장에 더 적합하다고 밝힌다. 노드 장애로 중간 서버가 사라지는 캐시 환경에는 맞지 않는다.
+
+## 6. Maglev: 룩업 테이블을 미리 채운다
+
+Google의 소프트웨어 로드밸런서 Maglev(NSDI 2016)에서 쓰는 방식이다. 핵심 아이디어는 한 문장이다. 크기 M인 룩업 테이블을 백엔드들이 번갈아 자기 선호 칸을 차지하며 채워 두고, 패킷은 5-tuple 해시로 테이블을 한 번 읽어 백엔드를 고른다.
+
+백엔드마다 두 해시로 선호 순열을 만든다. $\text{offset} = h_1(\text{name}) \bmod M$, $\text{skip} = h_2(\text{name}) \bmod (M-1) + 1$이고, $j$번째 선호 칸은 $(\text{offset} + j \times \text{skip}) \bmod M$이다. M은 소수여야 순열이 모든 칸을 돈다. 아래는 M=7, 백엔드 3개의 예시다.
+
+```text
+preference (offset, skip chosen for the example)
+B0: 3 0 4 1 5 2 6     (offset 3, skip 4)
+B1: 0 2 4 6 1 3 5     (offset 0, skip 2)
+B2: 3 4 5 6 0 1 2     (offset 3, skip 1)
+
+round 1: B0 takes 3 | B1 takes 0 | B2 wants 3 (taken) -> takes 4
+round 2: B0 takes 1 | B1 takes 2 | B2 takes 5
+round 3: B0 takes 6
+
+slot : 0  1  2  3  4  5  6
+owner: B1 B0 B1 B0 B2 B2 B0
+```
+
+각 라운드마다 백엔드가 순서대로 자기 선호 순열에서 아직 비어 있는 첫 칸을 가져간다. 그래서 모든 백엔드의 칸 수는 많아야 한 칸 차이다. 위 예시는 B0이 3칸, B1과 B2가 2칸이다. 패킷은 $\text{table}[\text{hash}(\text{5-tuple}) \bmod M]$로 $O(1)$에 백엔드를 찾는다.
+
+대신 백엔드가 바뀌면 테이블을 다시 채워야 하고, 이동 최소성은 Ring보다 떨어진다. Envoy의 `maglev` 정책은 이 논문 3.4절의 알고리즘을 고정 테이블 크기 65537로 쓰며 ring hash를 바로 대체할 수 있다고 한다. 같은 문서는 Maglev가 호스트 변경에 ring hash만큼 안정적이지 않고, 호스트가 빠질 때 시뮬레이션상 약 두 배의 키가 움직인다고 적는다.
+
+Cilium도 kube-proxy 대체 모드에서 Maglev 변형으로 백엔드를 고른다. 문서 기준으로 M은 소수여야 하고 기본값은 16381이며, M을 `100 * N`보다 크게 잡아야 백엔드가 바뀔 때 관련 없는 백엔드의 재배정 차이가 최대 1%로 유지된다. 그래서 기본값 16381은 서비스당 백엔드 약 160개까지에 맞는다. 테이블이 클수록 균형은 좋아지고 메모리와 생성 비용이 커진다.
+
+Maglev가 해시만 믿지 않고 연결 추적(connection tracking)을 함께 쓰는 이유도 여기에 있다. 백엔드 집합이 바뀌면 해시 결과가 달라질 수 있어서 진행 중인 연결을 고정해 둔다. 이 부분은 [L4와 L7 로드밸런싱](/posts/cs/network/l4-vs-l7-load-balancing/)에서 이어서 본다.
+
+## 7. Bounded loads: 해시가 균등해도 한 서버가 녹는다
+
+지금까지의 방식은 키 개수를 고르게 나눌 뿐 요청 부하까지 고르게 해 주지 않는다. 인기 키(hot key) 하나에 요청이 몰리면 그 키를 맡은 서버만 포화된다. Mirrokni 등(2016)의 bounded loads는 어떤 서버도 평균의 $c = 1+\varepsilon$배를 넘지 않게 상한을 둔다. 논문 초록 기준으로 클라이언트 $m$개, 서버 $n$개일 때 부하 상한은 $\lceil cm/n \rceil$이다.
+
+핵심 아이디어는 한 문장이다. 담당 서버가 이미 상한이면 해시 순서상 다음 서버로 넘긴다.
+
+```mermaid
+flowchart TD
+    A[요청 키 해시] --> B[담당 서버 선택]
+    B --> C{현재 부하가 상한 미만인가}
+    C -->|예| D[그 서버로 전달]
+    C -->|아니오| E[ring에서 다음 서버로 이동]
+    E --> C
+```
+
+예를 들어 서버 4대와 동시 요청 100개, $\varepsilon = 0.25$이면 상한은 $\lceil 1.25 \times 100 / 4 \rceil = 32$다. 서버 하나가 32개를 채우면 그 서버를 담당으로 하는 새 요청은 다음 서버로 흘러간다. 대가로 서버나 클라이언트가 추가·삭제될 때 이동하는 요소의 기대값이 $\varepsilon \le 1$에서 $O(1/\varepsilon^2)$배로 늘어난다고 논문 초록은 밝힌다. $\varepsilon$이 작을수록 균형은 좋아지고 이동은 늘어난다.
+
+HAProxy도 `hash-type consistent`와 함께 쓰는 `hash-balance-factor`로 이 알고리즘을 제공한다. 문서 기준으로 0(기본값)이면 꺼지고, 그 밖에는 100보다 큰 백분율이다. 150이면 평균 동시 요청의 1.5배를 넘는 서버가 생기지 않게 하고, 담당 서버가 상한이면 요청 해시에 따라 여유가 있는 다른 서버를 찾을 때까지 고른다. 값이 낮을수록 균형은 좋아지지만 평균적으로 더 많은 서버를 확인해야 해서, 문서는 125\~200을 적당한 범위로 든다.
+
+## 8. 한눈에 비교하고, Redis Cluster와 대비하기
+
+지금까지의 방식을 한 표로 모으면 선택 기준이 보인다.
+
+| 방식 | 조회 | 메모리 | 균형 | 제약과 특징 |
+|---|---|---|---|---|
+| `hash % N` | $O(1)$ | 없음 | 좋음 | N이 바뀌면 거의 전부 재배치 |
+| Ring + vnode | $O(\log(N \cdot V))$ | $O(N \cdot V)$ | V에 의존 | 임의 노드 추가·제거 가능, 가장 널리 쓰임 |
+| Rendezvous | $O(N)$ | 없음 | 좋음 | 구현 단순, N이 크면 조회 비용 증가 |
+| Jump | 짧은 루프 계산 | 없음 | 매우 좋음 | 버킷이 순차 번호, 중간 노드 제거 불가 |
+| Maglev | $O(1)$ 테이블 조회 | $O(M)$ | 거의 균등 | 변경 시 테이블 재생성, 제거 시 이동이 ring의 약 2배(Envoy 기준) |
+| 위 방식 + bounded loads | 기반 방식에 따름 | 기반 방식에 따름 | 부하 상한 보장 | 상한 때문에 이동량 증가 |
+
+기존 글 [Redis 정리](/posts/dev/cache/redis-summary/)에 나오는 Redis Cluster는 또 다른 접근이다. Redis 문서에 따르면 키 공간을 16384개 슬롯으로 나누고 슬롯은 `CRC16(key) mod 16384`로 정한다. 각 마스터 노드가 슬롯의 일부를 맡는다. 키에서 서버로 가는 길이 "해시 -> 고정된 슬롯 -> 슬롯 표에 적힌 노드" 두 단계다.
+
+```text
+Ring / Rendezvous / Jump / Maglev
+  key --hash--> server           (owner is computed, the server set is the input)
+
+Redis Cluster
+  key --CRC16 mod 16384--> slot --table--> node
+                                  ^
+                          slots are moved explicitly
+```
+
+일관된 해싱은 서버 집합이 바뀌면 계산 결과가 알아서 바뀐다. Redis Cluster는 슬롯 수가 고정이라 서버가 바뀌어도 키의 슬롯은 변하지 않고, 운영자가 슬롯을 노드 사이로 명시적으로 옮긴다. 이동량을 직접 통제하는 대신 표를 관리하는 비용이 든다. 쿠버네티스에서는 Envoy의 `ring_hash`와 `maglev` 정책, Cilium의 Maglev 서비스 로드밸런싱이 이 가족을 쓰며, Service 경로는 [Service 가상 IP와 kube-proxy](/posts/dev/kubernetes/service-virtual-ip-kube-proxy/)에서 다룬다.
+
+## 결론
+
+일관된 해싱의 목표는 하나다. 서버가 바뀔 때 이동하는 키를 $\frac{1}{N+1}$ 근처로 줄이는 것이다. 어떤 방식을 고를지는 무엇을 비싸게 여기는지에 달려 있다. 임의 노드를 자주 넣고 빼면 Ring과 vnode, 자료구조 없이 단순하게 가려면 Rendezvous, 번호 끝에서만 늘리는 샤딩이면 Jump, 패킷 단위 $O(1)$ 조회가 필요하면 Maglev가 맞는다. 해시가 균등해도 hot key 때문에 한 서버가 포화되면 bounded loads나 복제로 따로 막아야 한다.
+
+다음 글 [Merkle 트리](/posts/cs/algorithm/merkle-tree/)에서는 서버 사이의 데이터가 같은지를 해시 트리로 빠르게 비교하는 방법을 본다.
+
+## 출처
+
+- Karger 등, "Consistent hashing and random trees" (STOC 1997): https://dl.acm.org/doi/10.1145/258533.258660
+- Lamping, Veach, "A Fast, Minimal Memory, Consistent Hash Algorithm" (2014): https://arxiv.org/abs/1406.2294
+- Mirrokni, Thorup, Zadimoghaddam, "Consistent Hashing with Bounded Loads" (2016): https://arxiv.org/abs/1608.01350
+- Eisenbud 등, "Maglev: A Fast and Reliable Software Network Load Balancer" (NSDI 2016): https://www.usenix.org/conference/nsdi16/technical-sessions/presentation/eisenbud
+- Envoy 로드밸런서 문서(Ring hash, Maglev): https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers
+- Cilium kube-proxy 대체 문서(Maglev Consistent Hashing): https://docs.cilium.io/en/stable/network/kubernetes/kubeproxy-free/
+- HAProxy 설정 문서(`hash-balance-factor`): https://docs.haproxy.org/3.0/configuration.html
+- Redis Cluster 명세: https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/

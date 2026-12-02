@@ -1,0 +1,201 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:34:00.000Z
+title: "NetworkPolicy: API 서버는 저장만, 차단은 CNI 에이전트가"
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - networkpolicy
+  - cni
+  - conntrack
+description: NetworkPolicy가 저장되는 곳과 집행되는 곳이 다른 이유를 따라가며, 라벨이 노드의 패킷 규칙으로 바뀌는 과정과 AND/OR, DNS 차단 같은 함정을 정리한다.
+---
+
+## 개요
+
+NetworkPolicy는 "이 라벨의 Pod에는 이런 출처와 목적지의 연결만 허용한다"를 적은 오브젝트다. 쿠버네티스의 기본 네트워크 모델은 모든 Pod가 모든 Pod와 통신할 수 있는 것이라서, 프런트엔드 Pod 하나가 뚫리면 같은 클러스터의 DB Pod에 곧바로 닿는다. 노드나 서브넷 단위 방화벽으로는 이 경계를 긋기 어렵다. Pod IP가 계속 바뀌고, 한 노드에 여러 팀의 Pod가 섞이기 때문이다.
+
+그런데 정책을 `kubectl apply`로 저장하는 순간에는 아무 패킷도 막히지 않는다. API 서버는 정책을 저장만 하고, 실제로 패킷을 거르는 일은 각 노드의 CNI 정책 에이전트가 한다. CNI(Container Network Interface)는 Pod에 네트워크를 붙이는 플러그인 규격이고, 정책 에이전트는 그 플러그인과 함께 노드마다 떠서 정책을 패킷 규칙으로 바꾸는 프로세스다. 이 글은 그 분업을 따라간다. 저장, 라벨을 IP로 바꾸는 번역, 첫 패킷 판정, conntrack 기억의 순서이고, 마지막에는 정책을 쓰다 흔히 겪는 함정을 모은다.
+
+클러스터 전체 구조와 kind 실습 클러스터 준비는 [쿠버네티스 아키텍처 개요](/posts/dev/kubernetes/kubernetes-architecture-overview/), 정책이 저장되기까지의 요청 흐름은 [apiserver 요청 흐름](/posts/dev/kubernetes/apiserver-request-flow/)에서 다뤘다.
+
+Pod 사이 패킷 경로는 [Pod 간 통신 경로](/posts/dev/kubernetes/pod-network-cni-veth-vxlan/), Service ClusterIP가 Pod IP로 바뀌는 DNAT는 [Service 가상 IP와 kube-proxy](/posts/dev/kubernetes/service-virtual-ip-kube-proxy/), 직전 글은 [외부 트래픽과 externalTrafficPolicy](/posts/dev/kubernetes/external-traffic-policy-source-ip/)다.
+
+## 1. 정책은 허용 목록이고, 거부 규칙은 없다
+
+**격리**(isolated)가 핵심 개념이다. 어떤 정책도 선택하지 않은 Pod는 그 방향으로 비격리라서 모든 연결이 허용된다. 정책 하나가 Pod를 선택하고 `policyTypes`에 `Ingress`를 넣으면 그 Pod는 ingress가 격리되고, 정책들이 허용한 연결의 합집합만 들어올 수 있다. Ingress와 Egress는 따로 따진다. 공식 문서도 정책은 서로 충돌하지 않고 더해진다고 설명한다. 그래서 "전부 차단" 정책(`api-deny-all`)은 거부 규칙이 아니라 "격리하고, 허용은 없음"이다. 거기에 허용 정책을 하나 더 붙이면 그 허용이 합쳐져 열린다. 순서도 우선순위도 없다.
+
+```text
+policy A (select api, allow role=client)  --+
+                                            +--> union --> allowed set for api
+policy B (select api, allow ns=lab-other) --+
+
+no policy selects the pod  -> non-isolated -> allow all
+any policy selects the pod -> isolated     -> only the union
+```
+
+대상은 라벨 셀렉터로 고른다. `podSelector`는 정책과 같은 네임스페이스의 Pod, `namespaceSelector`는 네임스페이스 라벨(이름으로 고르려면 자동 라벨 `kubernetes.io/metadata.name`), `ipBlock`은 CIDR이다. 정책은 IP가 아니라 라벨로 쓰고, 이를 IP로 바꾸는 것은 에이전트의 일이다.
+
+예시 정책은 "lab 네임스페이스의 `api` Pod는 `role=client` Pod에서 오는 80/TCP만 받는다"이다.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: api-allow-client, namespace: lab }
+spec:
+  podSelector: { matchLabels: { app: api } }   # isolated target
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { role: client } }
+      ports:
+        - { protocol: TCP, port: 80 }          # Pod port, not Service port
+```
+
+## 2. 저장과 집행은 다른 곳에서 일어난다
+
+```mermaid
+flowchart LR
+  A[A save: kube-apiserver and etcd] --> B[B translate: node agent turns labels into IPs]
+  B --> C[C judge first packet: allow or silent drop]
+  C --> D[D remember: conntrack ESTABLISHED]
+```
+
+A는 컨트롤 플레인, B부터 D는 모두 노드 안에서 일어난다. 패킷은 API 서버를 지나지 않는다. 판정은 패킷이 실제로 지나는 노드의 커널에서 해야 하고, 데이터플레인 기술(iptables, nftables, eBPF)은 CNI마다 다르다. 그래서 쿠버네티스는 의도(라벨 기반 정책)만 API로 표준화하고 집행은 CNI 구현체에 맡긴다.
+
+대가는 분명하다.
+
+apiserver는 스키마 검증만 하고 "이 CNI가 정책을 집행할 수 있는가"는 확인하지 않는다. 공식 문서는 정책을 구현하는 컨트롤러 없이 NetworkPolicy를 만들면 효과가 없다고 말한다. 정책이 `kubectl get netpol`에 멀쩡히 보이는데 아무것도 막지 않는 상황이 가능하다. 오브젝트에는 status도 없어서 적용 여부는 실제 연결 테스트로만 확인한다.
+
+kind 클러스터에서는 누가 집행하는지부터 확인한다. kind는 v0.24.0부터 기본 CNI인 kindnet에 sig-network의 `kube-network-policies`를 넣어 정책을 기본 지원한다(kind 릴리스 노트). 원문 실습 기준으로 kindnet의 ClusterRole에는 정책, Pod, Namespace에 대한 list와 watch 권한이 있다.
+
+```bash
+kubectl -n kube-system get ds -o wide | grep -i kindnet
+kubectl get clusterrole kindnet -o yaml | grep -B2 -A8 -E 'networkpolicies|namespaces'
+```
+
+권한 목록에 `networkpolicies`가 없으면 v0.24.0 이전의 kind라 정책이 집행되지 않는다. 그때는 kind를 올리거나 Calico를 설치한 클러스터로 실습한다.
+
+## 3. 번역: 에이전트는 정책, Pod, Namespace를 함께 본다
+
+노드의 에이전트는 NetworkPolicy만 watch하지 않는다. Pod(라벨, IP, 노드)와 Namespace(라벨)도 지켜본다. Pod 라벨 하나만 바뀌어도, 새 Pod가 IP를 받기만 해도 판정 결과가 달라지기 때문이다. 정책은 라벨로 쓰였고 패킷에는 IP만 있으므로, 둘 사이 매핑을 계속 맞추는 reconcile 루프가 필요하다. 구조는 [컨트롤러의 내부](/posts/dev/kubernetes/controller-informer-workqueue/)에서 본 것과 같다.
+
+에이전트는 자기 노드의 Pod마다 "ingress와 egress 각각 격리되었는가"와 "허용 출처, 목적지, 포트의 합집합"을 계산한다. 집합을 해시로 다루는 감각은 [해시 테이블](/posts/cs/algorithm/hash-table/)과 같다. 계산 규칙은 네 가지다.
+
+| 상황 | 결과 |
+|---|---|
+| 여러 정책이 같은 Pod를 선택 | OR(합집합) |
+| `from`/`to` 목록의 각 항목 | 항목끼리 OR |
+| 한 항목 안에 `namespaceSelector`와 `podSelector` 둘 다 | AND |
+| `podSelector`만 있음 | 정책과 같은 네임스페이스의 Pod |
+
+`policyTypes`를 생략하면 Ingress는 항상 포함되고, Egress는 egress 규칙이 있을 때만 포함된다(공식 문서). 그래서 egress만 막으려는 정책에 `policyTypes`를 빼면 의도와 달리 ingress까지 격리된다.
+
+계산이 끝나면 데이터플레인에 반영한다. 방식은 구현체마다 다르다. 표의 NFQUEUE는 "이 패킷을 사용자 공간 프로그램에 넘겨 accept/drop 판정을 받아 오라"는 netfilter 동작이다.
+
+| 구현 방식 | 얻는 것 | 잃는 것 |
+|---|---|---|
+| 사용자 공간 첫 패킷 판정(kube-network-policies: nftables로 골라 NFQUEUE로 넘김) | 구현이 단순, 규칙 수가 Pod 수에 비례해 폭발하지 않음 | 새 연결마다 커널과 사용자 공간 왕복, 에이전트가 멈추면 새 연결 판정 불가 |
+| iptables/nftables 규칙 체인(Calico 등) | 커널 안에서 판정 | 규칙이 많으면 갱신 시간 증가, iptables는 선형 매칭 |
+| eBPF(Cilium 등) | 해시 맵 조회로 대규모에서도 빠름 | 커널 버전 의존, 디버깅 도구가 다름 |
+
+번역은 비동기라 늦을 수 있고, 공식 문서도 이 지연을 경고한다. 정책 처리가 끝나기 전에 만든 Pod는 잠시 보호 없이 시작될 수 있다. 반대로 새 Pod는 노드 1의 Pod A에는 바로 닿는데 노드 2의 Pod B에는 몇 초 뒤에야 닿을 수 있다. 각 노드의 에이전트가 따로 반영하기 때문이다. 정책이 언제 반영됐는지는 API로 알 수 없으므로, 시작 직후 특정 목적지가 꼭 필요하면 init container로 도달 가능해질 때까지 기다리라고 공식 문서는 권한다.
+
+## 4. 판정: 송신 노드와 수신 노드에서 한 번씩
+
+```text
+ lab-worker2 (client side)                             lab-worker (api side)
+ +--------+   +------------+   +-------------+         +--------------+   +-----+
+ | client |-->| (1) DNAT   |-->| (2) egress  |---(3)-->| (4) ingress  |-->| api |
+ | Pod    |   | kube-proxy |   |     check   | network |     check    |   | Pod |
+ +--------+   +------------+   +-------------+         +--------------+   +-----+
+                                agent verdict           agent verdict
+                                if isolated             if isolated
+```
+
+순서는 이렇다. client가 Service ClusterIP:80으로 보내면 송신 노드에서 DNAT가 먼저 일어나 목적지가 Pod IP와 targetPort로 바뀐다([NAT와 conntrack](/posts/cs/network/nat-conntrack/) 참고). 판정은 그 뒤의 Pod IP와 포트로 이뤄진다. 그래서 정책의 `ports`는 Service 포트가 아니라 Pod의 컨테이너 포트로 쓰고, 목적지는 Service가 아니라 Pod 셀렉터로 고른다.
+
+연결 하나가 통과하려면 송신 Pod의 egress와 수신 Pod의 ingress가 둘 다 허용해야 한다(공식 문서도 같다). 한쪽 정책에만 의존하지 않으므로 서로 다른 팀의 네임스페이스 소유자가 각자 자기 Pod의 경계를 독립적으로 지킬 수 있다.
+
+예외도 있다. 공식 문서 기준으로 Pod가 있는 노드와 오가는 트래픽은 항상 허용된다. 그래서 ingress를 엄격하게 걸어도 kubelet의 probe는 계속 성공한다. 반대로 다른 노드나 외부 LB의 헬스 체크는 막힐 수 있다.
+
+불허된 패킷은 거절 응답 없이 drop되는 구현이 많다. 클라이언트는 `connection refused`가 아니라 SYN 재전송 끝의 타임아웃을 본다. refused가 보이면 정책보다 대상 포트에 리스너가 없는 경우를 먼저 의심한다.
+
+## 5. 기억: 판정은 첫 패킷에만, 나머지는 conntrack
+
+conntrack(connection tracking, 연결 추적)은 리눅스 커널이 연결(출발지와 목적지의 IP, 포트, 프로토콜로 이뤄진 5-tuple)마다 NEW, ESTABLISHED 같은 상태를 기억하는 표다. 허용된 연결은 이 표에 ESTABLISHED로 기록된다. 이후 패킷과 응답은 별도 판정 없이 지나간다. 공식 문서도 허용된 연결의 응답 트래픽이 암묵적으로 허용된다고 설명한다. 판정 비용을 연결당 한 번으로 상각하는 상태 기반 방화벽 구조다.
+
+여기서 흥미로운 현상이 나온다. 이미 ESTABLISHED인 연결에 나중에 정책을 걸었을 때 끊기는지는 공식 문서가 구현 정의(implementation defined)라고 못 박은 동작이다. 공식 문서는 기존 연결에 영향을 줄 수 있는 방식으로 정책, Pod, 네임스페이스 라벨을 바꾸지 말라고 권한다. 원문의 kind 실습에서는 kindnet 기준으로, 전부 차단 정책을 건 뒤에도 열어 둔 keep-alive 연결의 200 OK가 계속 찍히고 새 연결만 막혔다. 구현에 따라 달라질 수 있어 이 동작에 기대면 안 된다.
+
+실습 명령은 이 정도다. 연결 하나를 열어 두고 정책을 건 뒤, 새 연결과 conntrack 항목을 비교한다.
+
+```bash
+# T2: client -> api keep-alive request every 2s on one TCP connection
+kubectl -n lab exec client -- sh -c 'while true; do printf "GET / HTTP/1.1\r\nHost: api\r\n\r\n"; sleep 2; done | nc api 80'
+# T1: snapshot rules before and after applying deny-all (nft-before.txt / nft-after.txt), then diff
+docker exec lab-worker nft list ruleset > nft-after.txt
+docker exec lab-worker conntrack -L -p tcp -d "$API_IP" --dport 80
+```
+
+관찰 포인트는 세 가지다. 새 연결은 타임아웃으로 막힌다. `diff`로 보면 `$API_IP`가 들어간 집합과 queue 규칙이 추가된다(테이블과 체인 이름은 버전마다 다르다). 열어 둔 연결의 conntrack 항목은 그대로 ESTABLISHED다. 정책을 걸었는데 일부 클라이언트는 되고 일부는 안 되는 장애의 원리가 이것이므로, 진단할 때는 기존 연결이 아니라 새 연결로 시험해야 한다. `api` Pod의 READY가 유지되는 것도 4절의 노드 트래픽 예외 덕분이다.
+
+## 6. 대시 하나 차이: AND와 OR
+
+`from`의 항목을 어떻게 쓰느냐에 따라 범위가 달라진다. 의도는 "lab-other 네임스페이스의 `role=client` Pod만 허용"이다.
+
+```yaml
+# wrong: two list items -> OR
+- from:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: lab-other } }
+    - podSelector: { matchLabels: { role: client } }
+
+# right: one list item -> AND
+- from:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: lab-other } }
+      podSelector: { matchLabels: { role: client } }
+```
+
+잘못된 버전은 "lab-other의 모든 Pod, 또는 내 네임스페이스의 `role=client` Pod"가 된다. 원문 실습에서도 라벨 없는 `outsider` Pod까지 열렸다. 올바른 버전에서는 `partner`만 통과하고 `outsider`는 막힌다. 공식 문서의 예시도 `ipBlock`, `namespaceSelector`, `podSelector`를 별도 항목(OR)으로 나열한다. 에이전트는 이 차이를 그대로 IP 집합의 차이로 만들기 때문에, 대시 하나가 허용 범위를 넓힌다.
+
+```mermaid
+flowchart TD
+  F[from list] --> Q{namespaceSelector and podSelector in the same item}
+  Q -->|same item| AND[AND: pods with that label in that namespace]
+  Q -->|separate items| OR[OR: every pod in that namespace or that label in my namespace]
+```
+
+## 7. 흔한 함정: egress default-deny가 DNS를 죽인다
+
+보안을 강화하려고 네임스페이스에 `podSelector: {}`와 `policyTypes: [Egress]` 정책을 넣고 필요한 목적지만 열었더니, 모든 Pod가 이름 해석에 실패하는 경우가 있다. egress 격리는 CoreDNS(kube-system의 `k8s-app=kube-dns`)로 가는 53번 포트도 막기 때문이다. 허용 목록에 DNS를 명시하지 않으면 DNS 질의의 첫 패킷부터 drop된다. DNS 동작은 [클러스터 DNS](/posts/dev/kubernetes/cluster-dns-ndots-coredns/)에서 다뤘다.
+
+증상으로 층을 가를 수 있다. 이름으로 접속하면 `bad address`(이름 해석 실패), ClusterIP로 직접 접속하면 타임아웃이다. "네트워크 장애"처럼 보이지만 원인은 정책 한 줄이다. 진단은 아래 순서로 한다.
+
+```mermaid
+flowchart TD
+  S[name lookup fails in a Pod] --> A{CoreDNS Pods running}
+  A -->|no| R[fix CoreDNS first]
+  A -->|yes| B{other Pods resolve fine}
+  B -->|yes| C[an egress policy selects this Pod]
+  B -->|no| D[check cluster wide DNS or ingress policy on CoreDNS]
+  C --> E[allow 53 UDP and TCP to kube-dns]
+```
+
+정책 적용 전에 열려 있던 장수명 연결은 구현에 따라 계속 동작하므로 "일부만 죽는" 모습이 나오기도 한다. 대처는 default-deny egress와 DNS 허용 정책을 항상 한 쌍으로 배포하고, 적용 후 새 연결로 확인하는 것이다. 한계도 알아 둔다. NetworkPolicy v1에는 거부 규칙, 우선순위, 클러스터 전역 정책이 없다. 관리자 수준의 정책은 sig-network의 network-policy-api 프로젝트가 별도 CRD(AdminNetworkPolicy, 이를 잇는 ClusterNetworkPolicy)로 다루고, 구현체가 지원해야 동작한다. kube-network-policies도 ClusterNetworkPolicy용 설치본을 따로 제공한다.
+
+## 결론
+
+- NetworkPolicy는 "무엇을 허용할지"를 적은 허용 목록이고, 정책이 모이면 합집합이 된다. 거부 규칙은 없다.
+- API 서버는 검증과 저장만 한다. 라벨을 IP로 바꾸고 첫 패킷을 판정하는 일은 노드의 CNI 에이전트가 하므로, 지원하지 않는 CNI에서는 정책이 있어도 효과가 없다.
+- 판정은 DNAT 이후의 Pod IP와 포트로, 송신 노드의 egress와 수신 노드의 ingress에서 각각 한 번씩 일어나고, 허용된 연결은 conntrack이 기억한다.
+- 장애는 "새 연결로 시험했는가", "from이 AND인가 OR인가", "DNS가 열려 있는가"로 좁힌다.
+
+다음 글은 지금까지의 네트워크 위에서 부하에 따라 Pod 수를 조절하는 [HPA 알고리즘](/posts/dev/kubernetes/hpa-algorithm/)이다.
+
+## 출처
+
+- [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+- [Kubernetes network model](https://kubernetes.io/docs/concepts/services-networking/)
+- [kubernetes-sigs/kube-network-policies](https://github.com/kubernetes-sigs/kube-network-policies)
+- [kube-network-policies 문서](https://kube-network-policies.sigs.k8s.io/docs/)
+- [kind v0.24.0 릴리스 노트](https://github.com/kubernetes-sigs/kind/releases/tag/v0.24.0)

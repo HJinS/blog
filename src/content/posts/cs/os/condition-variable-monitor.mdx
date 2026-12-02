@@ -232,7 +232,7 @@ Java에서 대기실을 나누려면 `java.util.concurrent.locks.ReentrantLock` 
 - 대기자 조건이 모두 같으면 `signal`, 섞여 있으면 `notifyAll`, 대기자가 많아 비용이 크면 조건별로 대기실을 나눈다.
 - Java의 `synchronized`는 모니터이고, 가상 스레드와의 관계는 JDK 버전에 따라 달라진다.
 
-락을 여러 개 쓰기 시작하면 이번에는 스레드끼리 서로의 락을 기다리며 멈추는 문제가 생긴다. [다음 글](/posts/cs/os/deadlock-priority-inversion/)에서 교착 상태와 우선순위 역전을 본다.
+[다음 글](/posts/cs/os/reader-writer-lock/)에서는 읽기가 대부분인 공유 데이터를 위한 읽기-쓰기 락을 본다. 락을 여러 개 쓰기 시작하면 스레드끼리 서로의 락을 기다리며 멈추는 문제도 생기는데, 이것은 [교착 상태와 우선순위 역전](/posts/cs/os/deadlock-priority-inversion/)에서 다룬다.
 
 ---
 
@@ -241,5 +241,5 @@ Java에서 대기실을 나누려면 `java.util.concurrent.locks.ReentrantLock` 
 - [pthread_cond_wait, POSIX.1-2024 (The Open Group)](https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_cond_wait.html)
 - [Object (Java SE 21 API) - wait, notify, notifyAll](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Object.html)
 - [Condition (Java SE 21 API)](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/Condition.html)
-- [OSTEP, Chapter 30 "Condition Variables"](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-cv.pdf)
+- [OSTEP, Chapter 30 "Condition Variables"](https://pages.cs.wisc.edu/\~remzi/OSTEP/threads-cv.pdf)
 - [JEP 491: Synchronize Virtual Threads without Pinning](https://openjdk.org/jeps/491)

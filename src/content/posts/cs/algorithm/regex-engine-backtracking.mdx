@@ -208,12 +208,14 @@ DFA(결정적 유한 오토마타, deterministic finite automaton)는 한 상태
 - Thompson 방식은 상태 집합을 한꺼번에 전진시켜 $O(n \cdot m)$을 보장한다. 대신 역참조 같은 기능을 포기한다.
 - Cloudflare 장애는 정규식의 약점과 전역 동시 배포가 겹친 결과였다. 사용자 입력이 닿는 곳에는 선형 엔진을, 설정 배포에는 단계적 롤아웃과 킬 스위치를 둔다.
 
+다음 글 [Merkle tree](/posts/cs/algorithm/merkle-tree/)에서는 해시를 트리로 쌓아 두 데이터 집합의 어디가 다른지 빠르게 찾는 구조를 본다.
+
 ---
 
 ## 출처
 
 - [Details of the Cloudflare outage on July 2, 2019](https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/)
-- [Russ Cox, Regular Expression Matching Can Be Simple And Fast](https://swtch.com/~rsc/regexp/regexp1.html)
+- [Russ Cox, Regular Expression Matching Can Be Simple And Fast](https://swtch.com/\~rsc/regexp/regexp1.html)
 - [V8 blog, An additional non-backtracking RegExp engine](https://v8.dev/blog/non-backtracking-regexp): Irregexp는 백트래킹 엔진
 - [Go regexp 패키지 문서](https://pkg.go.dev/regexp): 입력 크기에 선형 시간 보장
 - [Rust regex 크레이트 문서](https://docs.rs/regex/latest/regex/): 선형 시간 보장, 역참조와 look-around 미지원

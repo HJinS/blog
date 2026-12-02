@@ -1,0 +1,190 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:12:00.000Z
+title: "Server-Side Apply와 managedFields: 필드 소유권과 충돌"
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - server-side-apply
+  - managedfields
+  - kube-apiserver
+description: kube-apiserver가 managedFields로 필드마다 관리자를 기록하고 충돌을 판정하는 Server-Side Apply의 병합, 충돌, 소유권 이전과 제거 규칙을 따라간다.
+---
+
+## 개요
+
+사람의 `kubectl apply`, CI 파이프라인, HPA(HorizontalPodAutoscaler, 부하에 따라 replicas를 바꾸는 컨트롤러) 같은 컨트롤러는 같은 Deployment를 서로 모른 채 고친다. 오브젝트 전체에 붙는 resourceVersion은 "내가 읽은 뒤 누가 바꿨는가"만 알려 줄 뿐 "누가 어떤 필드를 책임지는가"는 알려 주지 않는다. 이 글은 kube-apiserver가 **필드 단위**로 책임자를 기록하고, 남의 필드를 모르고 덮어쓰려는 요청을 409로 막는 Server-Side Apply(SSA)를 다룬다.
+
+먼저 읽으면 좋은 글은 다음과 같다.
+
+- 컴포넌트 배치와 kind 실습 클러스터 준비: [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)
+- 오브젝트 단위의 409와 낙관적 동시성: [resourceVersion과 낙관적 동시성](/posts/dev/kubernetes/resourceversion-optimistic-concurrency/)
+- 직전 글: [ownerReference, finalizer, 가비지 컬렉션](/posts/dev/kubernetes/ownerreference-finalizer-gc/)
+
+## 1. 왜 서버가 병합을 해야 하나
+
+원래의 `kubectl apply`는 클라이언트 쪽 apply(Client-Side Apply, CSA)다. kubectl이 "지난번에 적용한 내용"을 `kubectl.kubernetes.io/last-applied-configuration` 어노테이션에 통째로 저장해 두고, 지난번 내용, 이번 파일, 현재 오브젝트를 비교하는 3-way merge로 패치를 직접 계산한다. 판단이 kubectl 한 명의 기억에만 있다.
+
+이 방식에는 두 가지 문제가 생긴다. HPA가 늘려 둔 `replicas`를 매니페스트를 다시 apply할 때마다 조용히 되돌리고, 누가 무엇을 바꿨는지 어디에도 남지 않는다. 또 파일 전체가 어노테이션에 복사되므로 어노테이션 전체 한도(256KiB)를 넘는 큰 CRD는 `metadata.annotations: Too long` 오류로 저장되지 않는다. 이 오류는 Prometheus Operator 같은 큰 CRD를 설치할 때 흔하고, 해결책이 `kubectl apply --server-side`다.
+
+SSA의 핵심 아이디어는 한 문장이다. 클라이언트는 "내가 원하는 필드와 값"이라는 의도(intent)만 보내고, 병합과 충돌 판정과 소유권 기록은 kube-apiserver 한 곳에서 한다. SSA는 v1.22에서 GA가 되었고, `ServerSideApply` 기능 게이트는 v1.31까지만 존재하다 제거되어 더 이상 끌 수 없다.
+
+| 방식 | 병합을 계산하는 곳 | 다른 주체의 변경에 대해 | 잃는 것 |
+|---|---|---|---|
+| update (PUT) | 클라이언트 | resourceVersion이 낡으면 409, 아니면 통째로 덮어씀 | 읽기-수정-쓰기 경합 |
+| Merge / Strategic Merge Patch | 서버(조각만) | 충돌 검사 없음, 마지막 쓰기가 이김 | 남의 필드를 경고 없이 덮어씀 |
+| 클라이언트 쪽 apply | kubectl | 조용히 되돌림 | 어노테이션 한도, 다른 도구와 공존 어려움 |
+| Server-Side Apply | kube-apiserver | 필드 단위 409로 드러남 | managedFields로 오브젝트 크기 증가 |
+
+## 2. 요청의 모양: apply-patch와 fieldManager
+
+SSA 요청은 PATCH의 한 종류이고, Content-Type이 `application/apply-patch+yaml`이다. `fieldManager` 쿼리 파라미터가 필수여서 요청자가 자기 이름을 밝힌다. kubectl은 기본값으로 `kubectl`을 쓴다.
+
+```mermaid
+sequenceDiagram
+    participant K as kubectl
+    participant A as kube-apiserver
+    participant E as etcd
+    participant C as controller
+    K->>A: PATCH apply-patch+yaml, fieldManager=kubectl
+    A->>A: merge, conflict check (Apply only)
+    A->>A: update managedFields
+    A->>E: write object with managedFields
+    E-->>A: stored
+    A-->>K: 200 OK or 201 Created
+    C->>A: Update (PUT or PATCH, no conflict check)
+    A->>E: write, ownership moves to controller
+```
+
+kubectl이 현재 오브젝트를 GET으로 읽어 와 계산하는 단계가 없다는 점이 CSA와 다르다. kind 클러스터에서 요청이 정말 그렇게 나가는지 `-v=8`로 볼 수 있다. 클러스터 준비는 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를 따른다.
+
+```bash
+kubectl apply --server-side -f web.yaml -v=8 2>&1 \
+  | grep -iE 'PATCH|Content-Type|Response Status'
+```
+
+요청 줄의 `fieldManager=kubectl&force=false`와 헤더의 `application/apply-patch+yaml`이 보이고, 응답은 처음 만들 때 201, 다시 apply하면 200이다. 서버는 이 요청을 인증과 인가를 거쳐 받는다. 기존 오브젝트에는 `patch` 권한이, apply로 새로 만들 때는 `create` 권한도 필요하다.
+
+## 3. managedFields: 필드 경로와 관리자의 표
+
+서버가 기록하는 표는 오브젝트의 `metadata.managedFields`에 들어 있다. 항목 하나는 관리자 하나의 기록으로 `manager`, `operation`(Apply 또는 Update), `apiVersion`, 필요하면 `subresource`를 담고, `fieldsV1`에 그 관리자가 소유한 필드 경로 집합이, `time`에 마지막 변경 시각이 적힌다. 표는 오브젝트의 일부라서 etcd에 같은 값으로 함께 저장된다.
+
+```text
+managedFields (summary)
+
+manager                   operation   owns
+------------------------  ----------  --------------------------------
+kubectl                   Apply       f:spec.f:replicas, f:image, labels
+kube-controller-manager   Update      f:metadata.f:annotations (revision)
+kube-controller-manager   Update      f:status.*  (subresource: status)
+```
+
+`fieldsV1`의 경로 표기는 다음과 같다. `f:이름`은 필드, `k:{...}`는 키로 식별하는 리스트 원소, `v:값`은 집합 원소, `i:번호`는 인덱스다. 경로를 접두 트리로 보면 합집합과 차집합으로 "내가 이번에 빼 버린 필드"를 계산할 수 있고, 이 구조는 [트라이와 래딕스 트리](/posts/cs/algorithm/trie-radix-tree/)에서 다룬 접두사 공유와 닮았다.
+
+```bash
+kubectl -n lab get deploy web --show-managed-fields -o yaml
+```
+
+kubectl은 기본으로 managedFields를 숨기므로 `--show-managed-fields`가 필요하다. 처음 apply한 직후에는 `kubectl [Apply]` 항목에 파일에 적은 필드만 있고 기본값으로 채워진 필드는 없다. deployment 컨트롤러가 쓴 어노테이션과 status는 `kube-controller-manager`의 Update 항목으로 따로 나뉘며 status 쪽에는 `subresource: status`가 붙는다. 관리자 이름은 fieldManager 파라미터가 없으면 User-Agent 헤더에서 추론한다.
+
+## 4. 충돌 판정: 바뀌고, 남도 소유할 때만
+
+충돌은 **Apply에만** 걸린다. 서버는 병합한 결과에서 의도에 포함된 필드 중 값이 실제로 바뀌는 것을 골라, 그 필드를 다른 관리자도 소유하는지 본다.
+
+```mermaid
+flowchart TD
+    A[apply 의도 도착] --> B[현재 오브젝트와 병합]
+    B --> C{값이 바뀌는 필드를 다른 관리자도 소유하나}
+    C -- 아니오 --> D[소유권 기록 후 저장]
+    C -- 예 --> E{force 인가}
+    E -- 아니오 --> F[409 Conflict, 요청 전체 거절]
+    E -- 예 --> G[남의 소유 제거 후 저장]
+```
+
+두 번째 applier를 흉내 내 보면 규칙이 보인다. `replicas: 4`를 `ci-bot` 이름으로 apply하면 `conflict with "kubectl": .spec.replicas`로 거절되고 오브젝트에는 아무 흔적이 남지 않는다. 충돌은 저장 이전에 판정되기 때문이다.
+
+```bash
+kubectl apply --server-side --field-manager=ci-bot --validate=false -f ci.yaml
+```
+
+값을 같게(`replicas: 3`) 맞춰 다시 apply하면 충돌이 아니라 **공동 소유**가 되고 두 관리자 항목 모두에 `f:spec.f:replicas`가 들어간다. 공동 소유 뒤에는 어느 쪽이 값을 바꾸든 상대가 소유자이므로 충돌이다. 충돌을 만난 applier에게는 세 가지 길이 있다.
+
+- 덮어쓰기: `--force-conflicts`로 값을 가져온다.
+- 포기하기: 자기 의도에서 그 필드를 빼고 다시 apply한다.
+- 맞추기: 값을 상대와 같게 해 공동 소유한다.
+
+`force`는 값 하나를 덮는 것이 아니라 상대의 `managedFields` 항목에서 그 필드를 지우는 **소유권 박탈**이다. 상대가 계속 동작하는 컨트롤러라면 다음 주기에 다시 써서 소유권을 되가져가므로 force는 해결이 못 된다. 두 주체가 번갈아 값을 바꾸는 진동만 생긴다.
+
+## 5. Update는 충돌하지 않는다
+
+PUT이나 일반 PATCH(operation이 Update)는 충돌 판정 없이 성공하고, 값이 바뀐 필드의 소유권만 쓴 관리자에게 넘긴다. SSA 이전부터 있던 PUT 기반 클라이언트가 갑자기 필드 충돌 409를 받으면 호환성이 깨지므로 충돌 검사는 apply를 쓰는 쪽에만 걸었다. 대신 소유권을 기록해 두어서 apply 쪽이 다음 요청에서 충돌로 그 사실을 알게 한다.
+
+HPA가 `scale` subresource로 replicas를 쓰는 상황을 흉내 낼 수 있다.
+
+```bash
+kubectl -n lab patch deploy web --subresource=scale --type=merge \
+  -p '{"spec":{"replicas":5}}' --field-manager=hpa-sim
+```
+
+kubectl이 소유한 필드를 바꾸는데도 이 patch는 성공하고, replicas는 3에서 5로 바뀌며 generation이 오른다. managedFields에서는 kubectl의 Apply 항목에서 `f:spec.f:replicas`가 사라지고 `hpa-sim [Update/scale]` 항목이 생긴다. 이어서 사람이 replicas 3인 파일을 다시 apply하면 `conflict with "hpa-sim"`으로 거절된다.
+
+```text
+time ->
+
+kubectl  Apply  replicas=3   owner: kubectl
+hpa-sim  Update replicas=5   owner: hpa-sim   (kubectl lost it)
+kubectl  Apply  replicas=3   409 conflict with hpa-sim
+```
+
+CI가 "아무도 매니페스트를 바꾸지 않았는데" 계속 실패한다면 다른 관리자가 그 필드를 Update로 가져간 것이고, 오류 메시지의 관리자 이름이 범인이다.
+
+## 6. 필드를 지우면 서버가 지운다
+
+SSA에서 "이전 의도에는 있었고 이번 의도에는 없는 필드"는 그 관리자가 소유권을 철회한 것으로 취급된다. 다른 소유자가 없으면 서버는 그 필드를 오브젝트에서 지우거나 기본값으로 되돌린다. 다른 소유자가 있으면 내 소유권만 빠진다. 이 규칙 덕분에 last-applied 어노테이션 없이도 "파일에서 지우면 클러스터에서도 지워진다"가 성립한다.
+
+여기에 함정이 있다. HPA를 붙이면서 replicas를 파일에서 성급히 지우면, HPA가 아직 한 번도 그 필드를 쓰지 않아 소유자가 사용자뿐인 경우 서버가 replicas를 기본값 1로 되돌린다. 3개이던 Pod가 곧 1개로 줄어든다. 이 사고는 컨트롤러가 정상이어도 일어나며, 이벤트를 보면 deployment와 replicaset 컨트롤러는 새 spec을 따랐을 뿐이다. 인과 사슬은 kube-apiserver의 제거 규칙에서 시작된다.
+
+공식 문서가 권하는 안전한 이관은 먼저 다른 관리자 이름으로 같은 값을 공동 소유해 두는 것이다.
+
+```bash
+kubectl apply --server-side --field-manager=handover-to-hpa \
+  --validate=false -f replicas-only.yaml   # spec.replicas: 3 만 담은 파일
+kubectl apply --server-side -f web-norep.yaml   # 이제 replicas를 지워도 3 유지
+```
+
+소유자가 `handover-to-hpa` 하나 남으므로 사람이 철회해도 필드가 지워지지 않고, 진짜 HPA가 나중에 Update하면 소유권이 그쪽으로 넘어간다.
+
+## 7. 리스트와 CRD: 원소 단위 소유
+
+리스트는 통째로 한 필드일 수도, 원소마다 다른 필드일 수도 있다. 스키마의 `x-kubernetes-list-type`이 이를 정한다.
+
+| listType | 의미 | 소유권 단위 |
+|---|---|---|
+| atomic | 리스트 전체가 하나의 값 | 한 관리자만 소유, 병합 시 통째로 교체 |
+| set | 스칼라 원소의 집합 | 원소별로 다른 관리자 가능 |
+| map | `x-kubernetes-list-map-keys`로 원소를 식별 | 원소별로 다른 관리자 가능 |
+
+Pod의 `containers`와 `env`는 `name`을 키로 하는 map 리스트다. 그래서 team-a가 `OWNER_A`, team-b가 `OWNER_B`를 따로 apply해도 서로 공존하고, managedFields에는 `k:{"name":"OWNER_A"}`와 `k:{"name":"OWNER_B"}`로 나뉘어 기록된다. team-b는 이미지와 args를 보내지 않았지만 그대로 남는다.
+
+문제는 CRD다. 스키마에 list-type 표식이 없으면 그 리스트는 atomic이다. 두 관리자가 원소를 하나씩 추가하려 하면 apply는 충돌하고, Update는 서로의 원소를 통째로 지울 수 있다. 오퍼레이터가 만든 CRD에서 흔히 보이므로 CRD 작성자는 리스트에 list-type을 명시해야 한다.
+
+## 결론
+
+SSA는 kubectl의 옵션이 아니라 kube-apiserver의 기능이다. 서버가 `managedFields`라는 "필드 -> 관리자" 표를 오브젝트와 함께 저장하므로, 의도를 병합하고, 남의 필드를 바꾸는 apply를 409로 막고, 철회한 필드를 지우는 판단을 한 곳에서 할 수 있다. 정리하면 이렇다.
+
+- 충돌은 Apply에만 걸린다. 값이 바뀌고 다른 소유자가 있을 때만 충돌이고, 값이 같으면 공동 소유다.
+- Update는 충돌 없이 성공하면서 소유권을 가져간다. 그래서 컨트롤러가 쓴 필드가 나중에 apply 충돌로 드러난다.
+- force는 값 덮어쓰기가 아니라 소유권 박탈이다. 컨트롤러와의 싸움은 force가 아니라 의도에서 필드를 빼서 푼다.
+- 마지막 소유자가 필드를 지우면 서버가 필드를 지우거나 기본값으로 되돌린다. replicas 이관은 공동 소유를 거친다.
+- 리스트는 listType이 map이나 set일 때만 원소 단위로 공존한다.
+
+다음 글에서는 apply가 통과한 요청이 어드미션 웹훅에서 막히며 클러스터를 멈추게 하는 경로를 본다: [어드미션 웹훅 장애가 클러스터를 멈추는 경로](/posts/dev/kubernetes/admission-webhook-failure/)
+
+## 출처
+
+- [Server-Side Apply (Kubernetes 공식 문서)](https://kubernetes.io/docs/reference/using-api/server-side-apply/)
+- [apimachinery objectmeta.go: TotalAnnotationSizeLimitB = 256KiB](https://github.com/kubernetes/apimachinery/blob/master/pkg/api/validation/objectmeta.go)
+- [ServerSideApply 기능 게이트 (Kubernetes 공식 문서)](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates-removed/)
+- [Prometheus Operator issue 4348: annotations Too long](https://github.com/prometheus-operator/prometheus-operator/issues/4348)
+- [Prometheus Operator troubleshooting](https://prometheus-operator.dev/docs/platform/troubleshooting/)

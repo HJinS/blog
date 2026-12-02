@@ -1,0 +1,302 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:03:00.000Z
+title: "쿠버네티스 전체 지도: 컴포넌트와 선언형 모델"
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - architecture
+  - control-plane
+description: 쿠버네티스 컴포넌트가 kube-apiserver를 중심으로 어떻게 나뉘고, spec과 status를 맞추는 선언형 모델 위에서 Deployment 하나가 Pod로 뜨기까지 어떤 순서로 일이 넘어가는지 한 장의 지도로 정리한다.
+---
+
+## 개요
+
+쿠버네티스(Kubernetes)를 처음 공부하면 이름부터 많다. kube-apiserver, etcd, 컨트롤러, 스케줄러, kubelet, kube-proxy, CRI, CNI. 각각을 따로 외우면 금방 섞인다. 반대로 "누가 누구에게 무엇을 요청하는가"라는 지도 한 장을 먼저 갖고 있으면, 이후에 나오는 롤링 업데이트, 프로브, Service 같은 기능은 모두 그 지도 위의 한 구간으로 읽힌다.
+
+이 글은 쿠버네티스 시리즈의 첫 글이고, 뒤의 모든 글이 이 지도를 전제로 한다. 이 글이 답하는 질문은 세 가지다.
+
+- 클러스터는 어떤 컴포넌트로 나뉘고, 각 컴포넌트는 무엇을 맡는가?
+- 컴포넌트끼리는 서로 직접 부르지 않는데, 그러면 일은 어떻게 다음 컴포넌트로 넘어가는가?
+- `kubectl apply` 한 번이 실제 컨테이너 실행으로 이어지기까지 어떤 순서를 거치는가?
+
+시리즈의 실습은 모두 로컬 kind 클러스터에서 한다. 클러스터를 만드는 방법은 2절에 한 번만 적는다.
+
+---
+
+## 1. 왜 지도가 먼저인가
+
+쿠버네티스에서 "Pod가 안 뜬다"는 증상 하나에도 원인 후보는 여럿이다. 요청이 API 서버에서 거부됐을 수도 있고, 스케줄러가 노드를 못 찾았을 수도 있고, 노드의 컨테이너 런타임이 이미지를 못 받았을 수도 있다. 이 후보들을 순서대로 짚으려면 먼저 요청이 어떤 경로를 지나가는지 알아야 한다.
+
+핵심 아이디어는 한 문장이다. **쿠버네티스는 모든 상태를 API 오브젝트로 저장하고, 여러 컴포넌트가 각자 맡은 오브젝트를 지켜보다가 원하는 상태와 현재 상태의 차이를 줄이는 시스템이다.**
+
+이 문장을 다섯 가지 규칙으로 풀면 아래 표가 된다. 2절부터 5절까지가 이 규칙을 하나씩 설명한다.
+
+| 규칙 | 한 줄 요약 | 설명하는 절 |
+|---|---|---|
+| 두 구역 | 전역 결정은 컨트롤 플레인, 실제 실행은 노드 | 2절 |
+| 상태는 오브젝트 | 클러스터 상태는 오브젝트로 etcd에 저장되고, etcd에 닿는 것은 kube-apiserver뿐 | 3절 |
+| hub-and-spoke | 컴포넌트끼리 직접 부르지 않고 모두 kube-apiserver의 클라이언트로 동작 | 3절 |
+| 선언형 조정 | spec(원하는 상태)과 status(현재 상태)를 따로 적고 차이를 줄인다 | 4절 |
+| 필드로 넘기는 일 | 한 컴포넌트가 채운 필드가 다음 컴포넌트의 일감이 된다. 실제 작업은 인터페이스 뒤 구현체가 한다 | 5절 |
+
+---
+
+## 2. 컨트롤 플레인과 노드, 두 구역
+
+클러스터는 두 구역으로 나뉜다. 컨트롤 플레인(control plane)은 스케줄링처럼 클러스터 전체에 대한 결정을 내리고, 클러스터 이벤트를 감지해 대응하는 구역이다. 노드(node)는 실제로 컨테이너가 도는 머신이다. 워커 노드(worker node)라고도 부른다.
+
+```
++-------------------- control plane --------------------+
+|                                                       |
+|  kube-controller-manager          kube-scheduler      |
+|             |                           |             |
+|             +----> kube-apiserver <-----+             |
+|                       |      |                        |
+|                       |      +----> etcd              |
++-----------------------|-------------------------------+
+                        |
+                        | HTTPS (watch, update)
+             +----------+-----------------+
+             |                            |
++-- node 1 --|-------------+ +-- node 2 --|-------------+
+|  kubelet     kube-proxy  | |  kubelet     kube-proxy  |
+|     |                    | |     |                    |
+|  container runtime (CRI) | |  container runtime (CRI) |
+|     |                    | |     |                    |
+|  [Pod] [Pod]             | |  [Pod]                   |
++--------------------------+ +--------------------------+
+```
+
+그림에서 노드로 내려가는 선이 kube-apiserver에서 나오고 etcd에서는 나오지 않는다는 점을 봐 두면 좋다. 노드의 kubelet과 kube-proxy는 kube-apiserver에만 HTTPS로 연결하고, etcd는 kube-apiserver 뒤에 숨어 있다. 이 이야기는 3절에서 이어진다.
+
+각 컴포넌트의 역할은 공식 문서의 설명을 기준으로 정리하면 다음과 같다.
+
+| 구역 | 컴포넌트 | 하는 일 |
+|---|---|---|
+| 컨트롤 플레인 | kube-apiserver | 쿠버네티스 HTTP API를 노출하는 핵심 서버. 모든 요청의 입구 |
+| 컨트롤 플레인 | etcd | 모든 API 서버 데이터를 담는 일관성 있고 가용성 높은 키-값 저장소 |
+| 컨트롤 플레인 | kube-scheduler | 아직 노드에 배정되지 않은 Pod를 찾아 적절한 노드에 배정 |
+| 컨트롤 플레인 | kube-controller-manager | 컨트롤러들을 실행. 논리적으로는 컨트롤러마다 별개지만 한 바이너리, 한 프로세스로 묶여 돈다 |
+| 컨트롤 플레인 | cloud-controller-manager | (선택) 클라우드 제공자와 연동 |
+| 노드 | kubelet | 노드마다 도는 에이전트. Pod와 그 안의 컨테이너가 실행되도록 보장 |
+| 노드 | kube-proxy | (선택) Service를 구현하는 네트워크 규칙을 노드에 유지. 같은 일을 하는 네트워크 플러그인을 쓰면 생략 가능 |
+| 노드 | 컨테이너 런타임 | 컨테이너를 실제로 실행하는 소프트웨어(containerd 등) |
+| 애드온 | CoreDNS 등 | 클러스터 전체의 DNS 이름 해석 |
+
+컨트롤 플레인 컴포넌트를 배포하는 방법도 여러 가지다. 전용 머신에서 systemd 서비스로 돌리기도 하고, 특정 노드의 kubelet이 관리하는 static Pod로 돌리기도 한다. kubeadm이 static Pod 방식을 쓰고, kubeadm으로 노드를 만드는 kind도 그렇다. 그래서 kind 클러스터에서는 kube-apiserver나 etcd가 `kube-system` 네임스페이스의 Pod로 보인다.
+
+**실습 환경 준비.** 시리즈의 실습은 kind(Kubernetes in Docker)를 쓴다. kind는 Docker 컨테이너 하나를 노드 하나로 삼아 로컬에 클러스터를 만든다. 컨트롤 플레인 1대와 워커 2대 구성이면 대부분의 실습이 된다.
+
+설정 파일 `kind-config.yaml`은 노드 역할만 적으면 된다.
+
+```yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: lab
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+```
+
+```bash
+kind create cluster --config kind-config.yaml
+kubectl get nodes -o wide
+kubectl -n kube-system get pods
+```
+
+`lab-control-plane`, `lab-worker`, `lab-worker2` 세 노드가 Ready로 보이면 된다. 노드의 INTERNAL-IP는 kind가 만든 Docker 네트워크 대역(원문 실습 기준 172.18.0.x)이다. 마지막 명령에서는 `kube-apiserver-lab-control-plane`, `etcd-lab-control-plane` 같은 이름의 Pod가 보인다. 이름 끝에 노드 이름이 붙는 것이 static Pod의 표시다. 노드 안을 들여다볼 때는 `docker exec -it lab-worker bash`처럼 노드 컨테이너에 들어간다.
+
+---
+
+## 3. 모든 길은 kube-apiserver로 통한다
+
+컴포넌트가 여럿이면 서로 어떻게 대화하는지가 문제다. 스케줄러가 kubelet에게 "이 Pod를 띄워라"라고 직접 말하는 구조라면, 컴포넌트가 늘어날 때마다 연결이 거미줄처럼 늘어난다. 한 컴포넌트가 잠시 죽으면 그 사이에 보낸 명령은 사라진다.
+
+쿠버네티스는 이 문제를 hub-and-spoke 구조로 푼다. hub-and-spoke는 바퀴의 축(hub) 하나에 바큇살(spoke)이 모두 모이듯, 모든 참여자가 중심 하나에만 연결하는 구조다. 쿠버네티스에서 그 중심이 kube-apiserver다. 공식 문서의 표현으로는 노드와 노드 위 Pod의 모든 API 사용이 API 서버에서 끝난다. 다른 컨트롤 플레인 컴포넌트는 원격 서비스를 노출하도록 설계되지 않았다.
+
+```mermaid
+flowchart LR
+  U[kubectl] --> API[kube-apiserver]
+  CM[kube-controller-manager] --> API
+  S[kube-scheduler] --> API
+  K[kubelet] --> API
+  P[kube-proxy] --> API
+  API --> E[(etcd)]
+  API -. logs, exec, port-forward .-> K
+```
+
+이 구조가 주는 성질은 세 가지다.
+
+1. **상태는 한 곳에 있다.** 클러스터의 상태는 전부 API 오브젝트로 etcd에 저장된다. 기본 구성에서 etcd를 직접 읽고 쓰는 컴포넌트는 kube-apiserver 하나다. 다른 컴포넌트는 언제나 API를 거쳐 오브젝트를 읽고 쓴다.
+2. **컴포넌트는 서로를 모른다.** 스케줄러는 kubelet이 몇 대인지 모른다. 스케줄러는 Pod 오브젝트에 노드 이름을 적을 뿐이고, kubelet은 자기 노드 이름이 적힌 Pod를 API에서 찾아 읽을 뿐이다.
+3. **검사도 한 곳에서 한다.** 모든 요청이 kube-apiserver를 지나므로 인증, 인가, 어드미션 검사를 한 지점에 둘 수 있다. 이 순서는 다음 글에서 자세히 다룬다.
+
+예외도 있다. `kubectl logs`, `kubectl exec`(attach), `kubectl port-forward`는 방향이 반대다. 이때는 kube-apiserver가 kubelet의 HTTPS 엔드포인트로 연결을 연다. 그리고 kubelet이 같은 노드의 컨테이너 런타임을 부를 때는 API를 거치지 않고 로컬 소켓으로 CRI를 호출한다.
+
+생기는 문제도 분명하다. kube-apiserver가 모든 길의 중심이므로, kube-apiserver나 그 뒤의 etcd가 느려지면 클러스터 전체가 느려진다. 다만 이미 실행 중인 컨테이너는 kubelet과 런타임이 계속 돌리므로, API가 잠시 멈춰도 돌던 Pod가 바로 죽지는 않는다. 새로운 변경이 반영되지 않을 뿐이다.
+
+---
+
+## 4. 선언형 모델: spec과 status를 맞추는 조정 루프
+
+명령형(imperative) 방식은 "Pod 세 개를 만들어라"처럼 동작을 지시한다. 지시를 받은 쪽이 중간에 죽거나 Pod 하나가 나중에 사라지면, 누군가 다시 지시해야 한다. 쿠버네티스는 선언형(declarative) 방식을 쓴다. 사용자는 "Pod가 세 개 있어야 한다"는 원하는 상태를 저장하고, 시스템이 계속 그 상태에 맞춘다.
+
+오브젝트는 이 두 가지를 따로 적는다. spec은 원하는 상태(desired state)이고, status는 관측된 현재 상태(current state)다. 공식 문서는 컨트롤러를 이렇게 정의한다. 컨트롤러는 적어도 하나의 리소스 종류를 추적하고, 그 오브젝트의 spec이 나타내는 원하는 상태에 현재 상태가 가까워지도록 만든다. 문서가 드는 비유는 온도 조절기다. 희망 온도를 설정하면 온도 조절기가 실제 온도를 보고 난방을 켜거나 끈다.
+
+```mermaid
+flowchart LR
+  W[watch objects] --> C[compare spec and status]
+  C -->|same| W
+  C -->|different| A[act via API]
+  A --> S[update status]
+  S --> W
+```
+
+이 끝나지 않는 반복을 조정 루프(reconciliation loop) 또는 제어 루프(control loop)라고 부른다. 단계별로 보면 다음과 같다.
+
+1. 컨트롤러는 맡은 오브젝트를 list로 한 번 읽고, 이후에는 watch로 변경을 받는다. watch는 kube-apiserver에 연결을 열어 둔 채, 오브젝트가 추가, 수정, 삭제될 때마다 이벤트를 흘려받는 API 호출이다.
+2. 변경이 오면 spec과 현실을 비교한다. 예를 들어 ReplicaSet의 `spec.replicas`가 3인데 실제로 Pod가 2개다.
+3. 차이를 줄이는 동작을 API로 요청한다. Pod를 직접 실행하지는 않는다. Job 컨트롤러도 Pod나 컨테이너를 직접 돌리지 않고, API 서버에 Pod를 만들거나 지우라고 요청한다.
+4. 관측한 결과를 status에 적고 다시 1로 돌아간다.
+
+이 루프가 이벤트가 아니라 상태를 기준으로 움직인다는 점이 중요하다. 이런 방식을 level-triggered라고 부른다. "Pod 하나가 지워졌다"는 이벤트를 놓쳐도, 다음에 상태를 다시 보면 Pod가 2개라는 사실은 그대로 보인다. 그래서 컨트롤러가 재시작되거나 이벤트를 몇 개 놓쳐도 결국 따라잡는다.
+
+생기는 문제는 "즉시"가 없다는 점이다. `kubectl apply`가 성공했다는 것은 원하는 상태가 저장됐다는 뜻이지, 컨테이너가 떴다는 뜻이 아니다. 실제 반영은 여러 루프가 차례로 돌면서 일어나고, 클러스터가 계속 변하면 전체가 안정 상태에 머무르지 않을 수도 있다. 공식 문서도 컨트롤러가 계속 돌며 유용한 변경을 만들 수 있다면 전체가 안정적인지는 중요하지 않다고 설명한다. 컨트롤러 내부 구조(informer, workqueue)는 [컨트롤러, informer, workqueue](/posts/dev/kubernetes/controller-informer-workqueue/)에서 다룬다.
+
+---
+
+## 5. 일은 오브젝트의 필드를 통해 넘어간다
+
+중앙에서 전체 흐름을 지휘하는 조정자가 없는데도 Deployment가 Pod로 이어지는 이유는 무엇인가. 답은 오브젝트의 필드다. 한 컴포넌트가 오브젝트를 만들거나 필드를 채우면, 그것을 watch하던 다음 컴포넌트가 그 변화를 자기 일감으로 받는다.
+
+| 누가 쓰는가 | 무엇을 쓰는가 | 누가 받아서 움직이는가 |
+|---|---|---|
+| 사용자(kubectl) | Deployment 오브젝트 | deployment 컨트롤러 |
+| deployment 컨트롤러 | ReplicaSet 오브젝트 | replicaset 컨트롤러 |
+| replicaset 컨트롤러 | Pod 오브젝트(노드 미정) | kube-scheduler |
+| kube-scheduler | Pod의 `spec.nodeName`(binding) | 그 노드의 kubelet |
+| kubelet | Pod의 `status`(phase, condition, IP) | EndpointSlice 컨트롤러 등 |
+| EndpointSlice 컨트롤러 | EndpointSlice 오브젝트 | kube-proxy, CoreDNS |
+
+컨트롤러가 어떤 오브젝트가 자기 것인지 구분하는 방법도 필드다. ReplicaSet은 자기가 만든 Pod의 `metadata.ownerReferences`에 자신을 적고, 레이블 셀렉터로 Pod를 고른다. 공식 문서의 예처럼 Deployment와 Job이 둘 다 Pod를 만들어도, Job 컨트롤러는 레이블로 구분하므로 Deployment가 만든 Pod를 지우지 않는다.
+
+노드에서 실제로 일을 하는 부분은 인터페이스 뒤의 구현체다. kubelet은 "무엇을 해야 하는가"만 알고, "어떻게"는 표준 인터페이스 뒤의 구현체에 맡긴다.
+
+```
+           kubelet
+              |
+   +----------+-----------+
+   |          |           |
+  CRI        CNI         CSI
+   |          |           |
+containerd  Calico,     EBS, NFS,
+CRI-O       Cilium ...  ...
+(run        (Pod IP,    (mount
+ container)  routes)     volumes)
+```
+
+CRI(Container Runtime Interface)는 컨테이너 실행, CNI(Container Network Interface)는 Pod 네트워크, CSI(Container Storage Interface)는 볼륨을 맡는다. 그림은 역할로 나눈 것이고, 실제 호출 경로는 조금 다르다. containerd 같은 런타임에서는 kubelet이 CRI로 Pod 샌드박스를 만들라고 요청하면 런타임이 CNI 플러그인을 불러 네트워크를 붙인다. Service 프록시도 교체할 수 있다. kube-proxy 대신 자체 프록시를 구현한 네트워크 플러그인을 쓰면 노드에 kube-proxy가 없어도 된다. 그래서 같은 쿠버네티스라도 클러스터마다 노드 안의 모습은 다를 수 있다.
+
+---
+
+## 6. 기준 여정: Deployment 하나가 Pod로 뜨기까지
+
+이제 지도 위에서 실제 요청 하나를 따라간다. `web`이라는 Deployment(replicas 3)를 `kubectl apply`로 만든 경우다. 시리즈의 다른 글은 대부분 이 여정의 한 구간을 확대해서 본다.
+
+```mermaid
+sequenceDiagram
+  participant U as kubectl
+  participant A as kube-apiserver
+  participant E as etcd
+  participant D as deployment controller
+  participant R as replicaset controller
+  participant S as kube-scheduler
+  participant K as kubelet
+  U->>A: apply Deployment web
+  A->>A: authn, authz, admission
+  A->>E: store Deployment
+  A-->>D: watch event
+  D->>A: create ReplicaSet web-HASH
+  A-->>R: watch event
+  R->>A: create 3 Pods, nodeName empty
+  A-->>S: watch event, unscheduled Pods
+  S->>A: binding, set nodeName
+  A-->>K: watch event, Pod on my node
+  K->>K: CRI run containers, runtime calls CNI
+  K->>A: update Pod status
+```
+
+구간별로 보면 다음과 같다.
+
+1. **요청 접수.** kube-apiserver가 요청을 인증, 인가, 어드미션 순서로 검사한 뒤 etcd에 저장한다.
+2. **Deployment -> ReplicaSet.** deployment 컨트롤러가 새 Deployment를 보고 ReplicaSet을 만든다. ReplicaSet 이름은 항상 `[DEPLOYMENT-NAME]-[HASH]` 형식이고, HASH는 Pod 템플릿을 해시한 `pod-template-hash` 레이블 값과 같다.
+3. **ReplicaSet -> Pod.** replicaset 컨트롤러가 Pod 템플릿으로 Pod 3개를 만든다. 이때 Pod는 아직 노드가 정해지지 않은 Pending 상태다. Pending은 클러스터가 Pod를 받아들였지만 컨테이너가 아직 준비되지 않은 상태로, 스케줄링 대기와 이미지 다운로드 시간을 포함한다.
+4. **노드 배정.** kube-scheduler가 노드를 고르고, 그 결정을 API 서버에 알린다. 이 과정을 binding이라고 하고, 결과는 Pod의 `spec.nodeName`에 남는다.
+5. **컨테이너 실행.** 그 노드의 kubelet이 Pod를 발견하고 CRI로 런타임에 컨테이너 실행을 요청한다. 런타임은 그 과정에서 CNI 플러그인을 불러 Pod에 IP를 붙인다.
+6. **상태 보고.** kubelet이 phase, condition, Pod IP를 status에 적는다. 컨테이너가 모두 준비되면(readiness 프로브가 있으면 그 프로브가 성공해야 한다) Pod의 Ready condition이 True가 된다.
+7. **Service 연결.** Service가 있다면 EndpointSlice 컨트롤러가 셀렉터에 맞는 Pod를 EndpointSlice에 기록한다. EndpointSlice는 Service 뒤에 있는 Pod들의 IP, 포트, 준비 상태를 담는 API 오브젝트다.
+8. **트래픽 전달.** kube-proxy가 EndpointSlice를 보고 노드의 패킷 규칙을 고치고, CoreDNS가 Service 이름을 해석한다.
+
+구간 2와 3의 결과는 kind 클러스터에서 바로 보인다.
+
+```bash
+kubectl create deployment web --image=nginx --replicas=3
+kubectl get rs,pods -l app=web --show-labels
+```
+
+ReplicaSet 이름이 `web-<해시>`이고, Pod 이름은 `web-<해시>-<임의 문자열>`이며, Pod의 레이블에 같은 `pod-template-hash` 값이 붙어 있는 것을 확인하면 된다. 이 해시는 이름 규칙이자 "이 Pod가 어느 템플릿 버전에서 나왔는가"를 나타내는 표시다. 템플릿을 고치면 해시가 바뀐 새 ReplicaSet이 생기는데, 이것이 [롤링 업데이트](/posts/dev/kubernetes/deployment-rolling-update/)의 출발점이다.
+
+이 여정에서 하나 기억할 점이 있다. spec이 바뀔 때마다 구간 2 \~ 8이 다시 돈다. 이미지 태그 하나를 바꿔도 새 ReplicaSet, 새 Pod, 새 스케줄링, 새 EndpointSlice 항목이 차례로 생긴다. 그리고 구간 사이에는 언제나 watch와 조정 루프가 끼어 있으므로, 어느 구간에서든 지연이나 실패가 생길 수 있다. 장애를 추적할 때는 Pod가 이 8구간 중 어디서 멈췄는지부터 찾는다.
+
+---
+
+## 7. 시리즈 읽는 순서
+
+시리즈는 기준 여정의 구간 순서를 따라 다섯 묶음으로 나뉜다.
+
+| 묶음 | 기준 여정 구간 | 글 |
+|---|---|---|
+| A. 아키텍처와 API | 1, 2 | [API 서버 요청 처리](/posts/dev/kubernetes/apiserver-request-flow/), [ServiceAccount 토큰](/posts/dev/kubernetes/serviceaccount-projected-token/), [resourceVersion과 낙관적 동시성](/posts/dev/kubernetes/resourceversion-optimistic-concurrency/), [etcd와 Raft, compaction](/posts/dev/kubernetes/etcd-raft-revision-compaction/), [컨트롤러와 informer](/posts/dev/kubernetes/controller-informer-workqueue/), [ownerReference와 finalizer](/posts/dev/kubernetes/ownerreference-finalizer-gc/), [Server-Side Apply](/posts/dev/kubernetes/server-side-apply-managed-fields/), [어드미션 웹훅 장애](/posts/dev/kubernetes/admission-webhook-failure/) |
+| B. 워크로드 | 3, 6 | [Pod 라이프사이클](/posts/dev/kubernetes/pod-lifecycle-phase-condition/), [프로브](/posts/dev/kubernetes/probes-startup-liveness-readiness/), [graceful termination](/posts/dev/kubernetes/pod-graceful-termination/), [네이티브 사이드카](/posts/dev/kubernetes/native-sidecar-containers/), [롤링 업데이트](/posts/dev/kubernetes/deployment-rolling-update/), [ConfigMap과 Secret 갱신](/posts/dev/kubernetes/configmap-secret-update-propagation/) |
+| C. 노드, 스케줄링, 리소스, 스토리지 | 4, 5 | [kubelet, CRI, containerd, runc](/posts/dev/kubernetes/kubelet-cri-containerd-runc/), [스케줄링 사이클](/posts/dev/kubernetes/kube-scheduler-scheduling-cycle/), [requests, limits, QoS](/posts/dev/kubernetes/requests-limits-qos-cgroup/), [노드 하트비트와 NotReady](/posts/dev/kubernetes/node-heartbeat-lease-notready/), [PV와 PVC 바인딩](/posts/dev/kubernetes/pv-pvc-binding-wait-for-first-consumer/), [kubelet 볼륨 매니저](/posts/dev/kubernetes/kubelet-volume-manager/) |
+| D. 네트워킹 | 5, 7, 8 | [Pod 네트워크와 CNI](/posts/dev/kubernetes/pod-network-cni-veth-vxlan/), [Service와 kube-proxy](/posts/dev/kubernetes/service-virtual-ip-kube-proxy/), [클러스터 DNS](/posts/dev/kubernetes/cluster-dns-ndots-coredns/), [externalTrafficPolicy](/posts/dev/kubernetes/external-traffic-policy-source-ip/), [NetworkPolicy](/posts/dev/kubernetes/networkpolicy-enforcement/) |
+| E. 운영 | 전체 | [HPA 알고리즘](/posts/dev/kubernetes/hpa-algorithm/), [PDB와 drain](/posts/dev/kubernetes/pdb-eviction-drain/), [Pod 상태별 장애 추적](/posts/dev/kubernetes/pod-troubleshooting-states/) |
+
+각 글은 이 지도의 어느 부분을 다루는지 개요에서 먼저 밝힌다. 낯선 컴포넌트 이름이 나오면 이 글의 2절 표로 돌아오면 된다.
+
+---
+
+## 결론
+
+쿠버네티스의 구조는 다섯 문장으로 줄일 수 있다.
+
+- 클러스터는 전역 결정을 내리는 컨트롤 플레인과 컨테이너를 실제로 돌리는 노드로 나뉜다.
+- 모든 상태는 API 오브젝트로 etcd에 저장되고, 모든 컴포넌트는 kube-apiserver를 통해서만 그 상태를 읽고 쓴다.
+- 오브젝트는 spec(원하는 상태)과 status(현재 상태)를 따로 적고, 컨트롤러는 그 차이를 줄이는 루프를 끝없이 돈다.
+- 일은 명령이 아니라 오브젝트의 필드로 넘어간다. 중앙 지휘자는 없다.
+- 노드의 실제 작업은 CRI, CNI, CSI 뒤의 구현체가 한다.
+
+이 구조 덕분에 컴포넌트 하나가 잠시 멈춰도 다시 상태를 보고 따라잡을 수 있다. 대가로 "apply 성공"과 "컨테이너 실행" 사이에는 여러 루프가 끼고, 문제를 찾을 때는 그 사이 어느 구간에서 멈췄는지를 짚어야 한다.
+
+다음 글 [kube-apiserver 요청 처리](/posts/dev/kubernetes/apiserver-request-flow/)에서는 기준 여정의 첫 구간, 요청이 인증, 인가, 어드미션을 거쳐 etcd에 저장되기까지를 확대해서 본다.
+
+---
+
+## 출처
+
+- Kubernetes Components: https://kubernetes.io/docs/concepts/overview/components/
+- Cluster Architecture: https://kubernetes.io/docs/concepts/architecture/
+- Controllers: https://kubernetes.io/docs/concepts/architecture/controller/
+- Communication between Nodes and the Control Plane: https://kubernetes.io/docs/concepts/architecture/control-plane-node-communication/
+- Deployments: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/
+- ReplicaSet: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/
+- Kubernetes Scheduler: https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/
+- Pod Lifecycle: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/
+- EndpointSlices: https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/
+- Network Plugins: https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/network-plugins/
+- Static Pods: https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/
+- kind Quick Start: https://kind.sigs.k8s.io/docs/user/quick-start/
+- kind Initial design: https://kind.sigs.k8s.io/docs/design/initial/

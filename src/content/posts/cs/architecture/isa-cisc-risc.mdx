@@ -1,0 +1,227 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:21:00.000Z
+title: ISA와 CISC vs RISC - x86-64와 AArch64, 명령어 인코딩, exec format error
+featured: false
+draft: false
+tags:
+  - architecture
+  - isa
+  - arm64
+  - container
+description: x86-64와 AArch64의 명령어 인코딩, 디코드, 메모리 모델 차이를 비교하고, 이 차이가 컨테이너의 exec format error로 드러나는 경로를 따라간다.
+---
+
+## 개요
+
+소프트웨어는 CPU 내부 회로를 직접 보지 않는다. 컴파일러와 운영체제가 보는 것은 "이 CPU에서는 이런 명령어를 이런 비트 패턴으로 쓰면 된다"는 약속이고, 이 약속을 **ISA**(Instruction Set Architecture, 명령어 집합 구조)라 한다. 이 글은 CISC 계열의 x86-64와 RISC 계열의 AArch64를 나란히 놓고, 명령어가 비트로 어떻게 인코딩되는지, 디코드가 왜 다르게 설계되는지, 메모리 순서와 원자 연산이 어떻게 갈리는지 본다. 마지막에는 Apple Silicon 노트북에서 만든 이미지가 amd64 노드에서 `exec format error`로 죽는 이유를 ISA 관점에서 풀어 낸다.
+
+앞 글 [숫자와 메모리 표현](/posts/cs/architecture/number-representation-memory-layout/)에서 같은 비트가 해석 규칙에 따라 다른 값이 된다는 점을 봤다. 명령어도 마찬가지다. 같은 바이트열이 x86-64에서는 어떤 명령어이고 AArch64에서는 전혀 다른 명령어이거나 해석 불가능한 값이다. 컨테이너가 호스트 커널과 CPU를 그대로 쓰는 이유는 [kubelet, CRI, containerd, runc](/posts/dev/kubernetes/kubelet-cri-containerd-runc/)에서 다룬다.
+
+---
+
+## 1. ISA는 소프트웨어와 하드웨어 사이의 계약이다
+
+ISA가 정하는 것은 다음과 같다.
+
+- 어떤 명령어가 있고 각각이 어떤 비트로 인코딩되는가
+- 레지스터가 몇 개이고 각각의 폭이 얼마인가
+- 메모리를 어떻게 주소 지정하는가
+- 메모리 순서 규칙과 예외 처리는 어떠한가
+
+같은 ISA를 구현하는 칩 내부 설계(파이프라인 깊이, 캐시, 실행 유닛 수)는 **마이크로아키텍처**(microarchitecture)라 부른다. 마이크로아키텍처는 세대마다 바뀌어도 ISA가 같으면 바이너리는 그대로 돈다.
+
+```text
+  Software (compiler, OS, your binary)
+  ---------------------------------------
+  ISA            <- contract: x86-64 / AArch64
+  ---------------------------------------
+  Microarchitecture (pipeline, caches, execution units)
+  Circuits
+```
+
+x86-64는 CISC(Complex Instruction Set Computer) 계열, AArch64(ARMv8-A 이상의 64비트 ARM)는 RISC(Reduced Instruction Set Computer) 계열의 대표다. 오늘날 두 진영의 고성능 코어는 모두 슈퍼스칼라, 비순차 실행을 쓰므로 "RISC가 빠르다"거나 "CISC가 빠르다"는 말은 의미가 약해졌다. 그래도 인코딩, 디코드 비용, 메모리 모델, 원자 연산, 바이너리 호환성에서는 실질적인 차이가 남는다.
+
+| 항목 | x86-64 (CISC 계열) | AArch64 (RISC 계열) |
+|---|---|---|
+| 명령어 길이 | 가변 1\~15바이트 | 고정 4바이트 |
+| 메모리 접근 | 연산 명령어가 메모리 피연산자를 쓸 수 있다 | load/store 명령어만 메모리에 접근한다 |
+| 범용 레지스터 | 16개 | 31개 |
+| 메모리 모델 | TSO(강한 순서) | 약한 순서 |
+
+이 표의 각 줄이 아래 섹션에서 하나씩 풀린다.
+
+---
+
+## 2. 명령어 인코딩: 가변 길이와 고정 길이
+
+디코더가 풀어야 할 첫 문제는 "다음 명령어가 어디서 시작하는가"다. x86-64 명령어는 접두사(prefix), REX/VEX/EVEX, opcode, ModRM, SIB, 변위, 즉시값 중 필요한 것만 붙어서 1\~15바이트가 된다. AArch64는 모든 명령어가 32비트이고 필드 위치가 규칙적이다.
+
+```text
+x86-64 (variable, 1..15 bytes): boundaries are known only after decoding
+
+  | 1B | 3B  |   7B    | 2B | 5B  | 4B |
+    ^     ^       ^
+    the start of each instruction depends on the length of the previous one
+
+AArch64 (fixed 4 bytes): instruction n always starts at PC + 4n
+
+  | 4B | 4B | 4B | 4B | 4B | 4B |
+```
+
+가변 길이는 자주 쓰는 명령어를 짧게 만들 수 있어 코드 밀도에 유리하다. 대신 여러 명령어를 동시에 디코드하기 어렵다. 앞 명령어의 길이를 알아야 다음 시작점을 알기 때문에 길이 판별이 직렬 의존이 된다. 이를 병렬로 하려면 모든 바이트 위치에서 추측으로 디코드하는 회로가 더 필요하다. 고정 길이는 n번째 명령어의 위치가 바로 정해지므로 디코더를 여럿 나란히 붙이기 쉽다.
+
+같은 동작을 실제 바이트로 보면 차이가 더 분명하다. 아래는 "주소 레지스터 + 8 위치의 메모리 값에 다른 레지스터 값을 더해 되돌려 쓴다"는 동작을 x86-64 한 명령어와 AArch64 세 명령어로 쓴 예다. x86-64의 `rbx`(주소)와 `rax`(더할 값) 역할을 AArch64에서는 `x0`와 `x2`가 맡고, `x1`은 임시 레지스터다. 인코딩은 clang으로 두 타깃을 어셈블하고 objdump로 확인한 값이다. x86-64는 메모리에 놓이는 바이트 순서 그대로, AArch64는 objdump 관례대로 32비트 명령어 워드 하나를 16진수로 적었다(리틀 엔디언이라 메모리에는 `01 04 40 f9` 순서로 놓인다).
+
+```text
+x86-64:   add [rbx+8], rax          bytes 48 01 43 08      (4 bytes, 1 instruction)
+
+AArch64:  ldr x1, [x0, #8]          word  f9400401         (4 bytes)
+          add x1, x1, x2            word  8b020021         (4 bytes)
+          str x1, [x0, #8]          word  f9000401         (4 bytes, 12 bytes total)
+```
+
+x86은 연산 명령어가 메모리를 직접 읽고 쓴다. AArch64는 **load/store 아키텍처**라서 메모리 접근은 `ldr`, `str` 계열만 하고, 연산은 레지스터끼리만 한다. 그 대신 명령어 하나하나가 단순하고 길이가 같다.
+
+---
+
+## 3. 레지스터 수와 스필
+
+레지스터는 CPU 안에서 가장 빠른 저장소다. 값이 레지스터에 다 들어가지 않으면 컴파일러는 일부를 메모리(스택)로 내렸다가 다시 올리는데, 이를 **스필**(spill)이라 한다. x86-64는 범용 레지스터가 16개다. Intel APX(Advanced Performance Extensions) 명세는 새 접두사 REX2로 R16\~R31을 추가해 이를 32개로 늘린다. AArch64는 31개(X0\~X30)에 제로 레지스터와 SP가 따로 있다.
+
+| ISA | 범용 레지스터 | 이름 |
+|---|---|---|
+| x86-64 | 16개 | RAX, RBX, ..., RSP, RBP, R8\~R15 |
+| x86-64 + APX | 32개 | 위 16개 + R16\~R31 |
+| AArch64 | 31개 + XZR, SP | X0\~X30 (X30은 링크 레지스터) |
+
+레지스터가 많을수록 컴파일러가 스필을 줄일 수 있다. 예를 들어 함수 안에서 동시에 살아 있는 값이 20개라면, 레지스터 16개로는 적어도 4개를 스택에 내렸다 올려야 하지만 31개면 모두 레지스터에 둘 수 있다. load/store 구조는 연산 전에 값을 레지스터로 가져와야 하므로 레지스터가 넉넉해야 효율이 나는 설계이기도 하다. 다만 이 차이가 실제 성능에 얼마나 반영되는지는 프로그램과 컴파일러에 따라 달라서, 이 글에서는 수치로 말하지 않는다.
+
+---
+
+## 4. 디코드: x86도 안에서는 RISC처럼 돈다
+
+복잡한 가변 길이 명령어를 그대로 파이프라인에 흘리면 단계마다 처리 시간이 들쭉날쭉해 파이프라이닝과 비순차 실행이 어렵다. 그래서 현대 x86 코어는 명령어를 내부의 단순하고 균일한 **μop**(micro-operation, 마이크로 연산)으로 쪼개서 실행한다. 길이 판별과 디코드 비용을 줄이려고 디코드된 μop를 **μop cache**에 둔다.
+
+```mermaid
+flowchart LR
+  A["x86 variable length instructions"] --> B["Length detection and decode"]
+  B --> C["uops"]
+  C --> D["uop cache"]
+  D --> E["Out of order backend"]
+  C --> E
+  F["AArch64 fixed 4B instructions"] --> G["Simple decode"]
+  G --> E
+```
+
+결과적으로 x86의 내부는 RISC처럼 움직이고, ISA는 오래된 바이너리와의 호환을 위한 프런트엔드 계층이 된다. AArch64는 디코드가 단순해서 디코더 폭을 넓히는 데 유리하다. 대부분 명령어가 1:1에 가까운 단순 매핑으로 실행되고 일부는 분해되거나 융합된다.
+
+그렇다면 ISA 차이는 더 이상 중요하지 않을까. 그렇지 않다. 가변 길이 디코드의 전력과 면적 비용(μop cache로 완화), 레지스터 수, 메모리 모델, 원자 연산 방식, 바이너리 호환성은 μop 변환 뒤에도 남는다.
+
+---
+
+## 5. 메모리 모델과 원자 연산
+
+x86은 **TSO**(Total Store Order, 강한 순서)라서 "앞의 store가 뒤의 load보다 늦게 보이는" 재정렬만 허용하고 store끼리, load끼리는 순서를 지킨다. ARM은 약한 순서라서 더 많은 재정렬을 허용하고, 그만큼 배리어가 자주 필요하다. 자세한 litmus 테스트는 [메모리 모델과 배리어](/posts/cs/architecture/memory-model-barriers/)에서 다룬다.
+
+원자 연산(읽고 수정하고 쓰는 것을 쪼개지지 않게 하는 연산)을 만드는 방식도 다르다.
+
+| 항목 | x86-64 | AArch64 |
+|---|---|---|
+| 메모리 순서 | TSO. store -> load 재정렬만 허용 | 약한 순서. 명시적 배리어나 acquire/release 필요 |
+| 원자 연산 | `LOCK` 접두사(`lock cmpxchg`, `lock xadd`) | ARMv8.0은 LL/SC(`LDXR`/`STXR` 재시도 루프), ARMv8.1부터 LSE의 단일 명령어(`CAS`, `LDADD` 등) |
+
+LL/SC는 "읽으면서 표시해 두고, 쓸 때 그 사이에 아무도 건드리지 않았으면 성공"하는 방식이다. 실패하면 처음부터 다시 시도하는 루프가 된다. 코어가 많은 서버에서 경합이 심하면 이 재시도가 폭증해 확장성이 떨어진다. LSE(Large System Extensions)는 ARMv8.1에서 들어온 원자 연산 명령어 묶음이다. 그래서 AWS Graviton 이전 가이드는 Graviton2 이상을 대상으로 LSE를 포함하는 `-march=armv8.2-a`로 빌드하거나, 런타임에 CPU를 감지해 LSE를 쓰는 `-moutline-atomics`를 추가하라고 안내한다. 이 가이드는 특정 기업의 장애 사례가 아니라 플랫폼 이전 때 반복되는 문제를 정리한 1차 자료다.
+
+또 하나의 함정은 순서 버그의 표면화다. x86에서는 우연히 맞던 잘못된 동기화 코드(배리어 누락, 일반 변수로 플래그 공유)가 ARM으로 옮기면 간헐적 데이터 경합으로 드러난다. 같은 C 코드가 x86 서버에서는 멀쩡하고 ARM 서버에서만 가끔 잘못된 값을 읽는다면 메모리 순서를 먼저 의심한다. C11 atomic의 acquire/release가 쓰였는지, 일반 변수로 동기화하지 않았는지 확인하고 ThreadSanitizer로 데이터 경합을 찾는다.
+
+---
+
+## 6. 바이너리 호환성: ELF와 시스템 콜
+
+컴파일된 기계어는 ISA와 ABI(호출 규약, 시스템 콜 번호)에 묶인다. 리눅스에서 `write` 시스템 콜은 x86-64에서 1번이고 arm64에서 64번이다. 같은 소스를 다른 ISA로 다시 컴파일해야 하는 이유가 여기에 있다.
+
+실행 파일(ELF, Executable and Linkable Format)은 헤더에 어떤 ISA용인지 기록한다. 이 값이 `e_machine`이고 커널 헤더 `elf-em.h` 기준으로 `EM_X86_64`는 62, `EM_AARCH64`는 183이다. `execve`가 이 값을 보고 현재 커널이 실행할 수 없는 형식이면 `ENOEXEC`를 돌려준다. execve 매뉴얼도 `ENOEXEC`를 "인식할 수 없는 형식이거나 다른 아키텍처용"인 실행 파일의 오류로 설명한다. 이것이 **exec format error**다.
+
+```text
+ELF header
++----------------------+
+| magic: 7f 45 4c 46   |
+| ...                  |
+| e_machine = 62       |  x86-64   -> runs on an x86-64 kernel
+| e_machine = 183      |  AArch64  -> runs on an AArch64 kernel
++----------------------+
+execve: e_machine does not match this CPU -> ENOEXEC ("exec format error")
+```
+
+컨테이너는 가상 머신이 아니라 호스트 커널 위의 격리된 프로세스다. 배포판 차이(라이브러리, 패키지)는 이미지 안의 사용자 공간 파일로 해결되지만, 기계어는 호스트 CPU가 직접 실행하고 시스템 콜은 호스트 커널이 처리한다. 그래서 컨테이너가 "어디서나 똑같이 돈다"고 해도 ISA만은 호스트와 맞아야 한다. 리눅스 배포판이 달라도 되는 것은 커널 ABI의 하위 호환이 강하게 유지되기 때문이다.
+
+---
+
+## 7. 멀티 아키텍처 이미지와 exec format error
+
+OCI 레지스트리에서 하나의 태그는 **image index**(Docker 문서의 manifest list와 같은 역할)를 가리킬 수 있고, 이 index가 플랫폼별 manifest 여러 개를 가리킨다. 이미지를 pull하면 런타임이 자기 플랫폼에 맞는 manifest를 고른다. index에 자기 플랫폼이 없으면 pull 단계에서 실패하지만, index 없이 manifest 하나만 있는 단일 아키 이미지는 그대로 받아 와서 실행 단계에서야 문제가 드러난다.
+
+```mermaid
+flowchart TD
+  T["Tag myapp:1.0"] --> I["image index"]
+  I --> A["linux amd64 manifest"]
+  I --> B["linux arm64 manifest"]
+  N["arm64 node: containerd"] --> I
+  B --> R["runc execve: e_machine 183, OK"]
+  S["Single manifest, no index: amd64 only"] --> X["arm64 node pulls it anyway"]
+  X --> E["execve: e_machine 62, ENOEXEC"]
+```
+
+Apple Silicon 노트북에서 빌드한 arm64 전용 이미지를 amd64 노드에 배포하면(반대도 같다) 컨테이너가 시작하자마자 종료된다. 로그에는 `exec /app: exec format error` 한 줄만 남고 Pod는 CrashLoopBackOff로 간다. 컨테이너 런타임이 이 바이너리를 어떻게 `execve`까지 가져가는지는 [kubelet, CRI, containerd, runc](/posts/dev/kubernetes/kubelet-cri-containerd-runc/)에서 다룬다. 확인과 해결은 다음 순서다. 클러스터 준비는 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를 참고한다.
+
+```bash
+# 이미지가 가진 플랫폼 목록
+docker buildx imagetools inspect myapp:1.0
+
+# 노드 아키텍처
+kubectl get node -L kubernetes.io/arch
+
+# 두 아키텍처를 한 태그로 빌드하고 푸시
+docker buildx build --platform linux/amd64,linux/arm64 -t myapp:1.0 --push .
+```
+
+이미지의 플랫폼 목록에 노드의 아키텍처가 없으면 원인이 확정된다. 해결은 멀티 아키 이미지를 만들어 같은 태그 아래 image index로 푸시하거나, 단일 아키 이미지라면 노드 라벨 `kubernetes.io/arch`로 `nodeSelector`나 affinity를 걸어 맞는 노드에만 배치하는 것이다.
+
+에뮬레이션이라는 우회로도 있다. 리눅스의 `binfmt_misc`에 QEMU 같은 인터프리터를 등록하면 다른 ISA의 바이너리도 실행은 된다. Docker 문서도 QEMU 에뮬레이션을 이용한 멀티 플랫폼 빌드를 설명하면서, 에뮬레이션이 네이티브 빌드보다 훨씬 느릴 수 있다고 적는다. "동작은 하니까" 문제를 못 느끼기 쉬운 이유다. 일부 SIMD 확장처럼 지원되지 않는 명령어를 만나면 실행 중 SIGILL로 죽을 수도 있다.
+
+---
+
+## 8. 정리: 차이가 드러나는 곳
+
+| 증상 | 원인 | 확인과 대응 |
+|---|---|---|
+| 시작하자마자 `exec format error` | 이미지 ISA와 노드 CPU 불일치 | `imagetools inspect`로 플랫폼 확인, 멀티 아키 빌드 또는 `nodeSelector` |
+| 로컬에서는 되는데 느리거나 SIGILL | QEMU, Rosetta 에뮬레이션의 한계 | 대상 아키텍처 노드에서 네이티브로 실행 |
+| ARM 서버에서 코어가 많을수록 확장이 안 됨 | LL/SC 재시도 폭증 | LSE 지원 옵션(`-march=armv8.2-a` 이상, `-moutline-atomics`)으로 빌드 |
+| x86에서는 멀쩡하던 코드가 ARM에서 간헐적 오류 | 약한 메모리 순서에 드러난 동기화 누락 | acquire/release 또는 배리어, ThreadSanitizer |
+
+---
+
+## 결론
+
+- ISA는 소프트웨어와 하드웨어의 계약이고, 같은 ISA를 구현하는 내부 설계는 마이크로아키텍처로 따로 바뀐다.
+- x86-64는 가변 길이(1\~15바이트)와 메모리 피연산자, AArch64는 고정 4바이트와 load/store 구조다. 고정 길이는 디코더를 넓히기 쉽고, 가변 길이는 코드 밀도에 유리하다.
+- x86도 내부에서는 μop로 쪼개 RISC식 백엔드로 실행한다. 그래도 레지스터 수, 메모리 모델(TSO 대 약한 순서), 원자 연산 방식, 바이너리 호환성의 차이는 남는다.
+- 기계어는 ELF의 `e_machine`과 시스템 콜 번호로 ISA에 묶인다. 맞지 않으면 `execve`가 `ENOEXEC`를 돌려주고, 컨테이너에서는 `exec format error`와 CrashLoopBackOff로 보인다.
+- 멀티 아키 이미지(image index)와 노드 라벨 `kubernetes.io/arch`로 맞추고, 에뮬레이션은 성능과 명령어 지원 한계를 알고 쓴다.
+
+명령어를 어떻게 디코드하는지 봤으니, 이 명령어들이 파이프라인을 어떻게 흘러가고 분기 예측이 틀리면 무엇이 일어나는지는 [파이프라인과 분기 예측, Spectre](/posts/cs/architecture/pipeline-branch-prediction-spectre/)에서 이어진다.
+
+---
+
+## 출처
+
+- [aws/aws-graviton-getting-started](https://github.com/aws/aws-graviton-getting-started)
+- [Docker Docs: Multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
+- [Intel APX Architecture Specification](https://cdrdv2-public.intel.com/861610/355828-007-intel-apx-spec.pdf)
+- [Linux kernel: include/uapi/linux/elf-em.h](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/elf-em.h)
+- [Linux kernel: arch/x86/entry/syscalls/syscall_64.tbl](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/syscalls/syscall_64.tbl)
+- [Linux kernel: include/uapi/asm-generic/unistd.h](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/asm-generic/unistd.h)
+- [execve(2) man page](https://man7.org/linux/man-pages/man2/execve.2.html)
+- [Linux kernel docs: binfmt_misc](https://www.kernel.org/doc/html/latest/admin-guide/binfmt-misc.html)

@@ -1,0 +1,209 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:07:00.000Z
+title: "etcd 쓰기 경로와 revision: Raft 복제, compaction, defrag, NOSPACE"
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - etcd
+  - raft
+  - mvcc
+description: etcd가 쓰기 하나를 Raft로 복제하고 revision을 붙여 bbolt에 쌓는 과정과, compaction 후에도 파일이 줄지 않아 NOSPACE가 걸리는 이유, 복구 순서를 따라가 본다.
+---
+
+## 개요
+
+Kubernetes 클러스터의 상태는 전부 etcd에 있다. kube-apiserver만 etcd와 직접 통신하고, scheduler, controller, kubelet은 apiserver의 list/watch로 상태를 본다. 그래서 etcd가 느려지거나 가득 차면 컨트롤 플레인 전체가 읽기만 되거나 아예 멈춘다.
+
+이 글은 etcd 쪽 사정을 하나의 흐름으로 따라간다. 쓰기 하나가 Raft로 복제되고, revision이 붙고, bbolt 파일에 쌓이고, compaction과 defrag로 정리되고, 정리가 늦으면 NOSPACE로 쓰기가 막힌다.
+
+클러스터 전체 구조는 [쿠버네티스 아키텍처 개요](/posts/dev/kubernetes/kubernetes-architecture-overview/), apiserver가 요청을 etcd 쓰기로 바꾸는 과정은 [apiserver 요청 흐름](/posts/dev/kubernetes/apiserver-request-flow/)에서 다뤘고, 직전 글 [resourceVersion과 낙관적 동시성](/posts/dev/kubernetes/resourceversion-optimistic-concurrency/)에서 본 resourceVersion이 어디서 오는지가 이 글의 출발점이다.
+
+## 1. revision: 모든 변경에 붙는 전역 번호
+
+etcd는 **MVCC**(다중 버전 동시성 제어, Multi-Version Concurrency Control) 저장소다. 값을 덮어쓰지 않고 변경마다 새 버전을 쌓는다. 각 버전을 구분하는 번호가 **revision**이고, etcd 전체가 공유하는 단조 증가 카운터다. 키 하나가 아니라 클러스터의 모든 쓰기가 같은 카운터를 올린다. 그래서 etcd는 "특정 시점의 값 조회"와 "특정 revision 이후 변경 구독(watch)"을 할 수 있다.
+
+키마다 세 값이 붙는다.
+
+| 필드 | 뜻 |
+|---|---|
+| create_revision | 키가 만들어진 revision |
+| mod_revision | 키가 마지막으로 바뀐 revision |
+| version | 키가 만들어진 뒤 바뀐 횟수 |
+
+오브젝트의 `metadata.resourceVersion`은 이 mod_revision에서 온다. 낙관적 동시성은 etcd 트랜잭션이 mod_revision을 비교하는 방식으로 구현된다. `lab-etcd` 네임스페이스에 ConfigMap `demo`를 `v=1`로 만든 뒤 patch를 두 번(`v=2`, `v=3`) 하고 etcd에서 직접 읽으면 이렇게 보인다.
+
+```bash
+kubectl -n lab-etcd patch cm demo -p '{"data":{"v":"3"}}'
+etcdctl get /registry/configmaps/lab-etcd/demo -w json
+```
+
+etcdctl 출력에서 create_revision은 그대로이고 mod_revision만 커지며 version은 3이 된다. `kubectl get cm demo -o jsonpath='{.metadata.resourceVersion}'`로 본 값도 mod_revision과 같다. patch 두 번에 mod_revision이 정확히 +2가 아닐 수도 있다. 카운터는 다른 오브젝트의 변경(리더 선출 Lease, 노드 상태 등)과 공유하기 때문이다.
+
+이 글의 `etcdctl`은 kind 컨트롤 플레인의 etcd 파드(`etcd-lab-control-plane`) 안에서 `kubectl -n kube-system exec`로 실행하고, `/etc/kubernetes/pki/etcd/` 아래 인증서를 옵션으로 넘긴 것을 줄여 쓴 것이다. 클러스터 준비는 [쿠버네티스 아키텍처 개요](/posts/dev/kubernetes/kubernetes-architecture-overview/)에 있다.
+
+```text
+revision   101          102          103          104
+           |            |            |            |
+key demo   create v=1   patch v=2    (other key)  patch v=3
+           create=101   create=101                create=101
+           mod=101      mod=102                   mod=104
+           version=1    version=2                 version=3
+```
+
+위 그림에서 103번은 demo와 무관한 다른 키의 변경이다. 이 번호는 etcd 안에서 한 번 쓰이면 사라지지 않고 이어진다.
+
+## 2. 쓰기 하나가 etcd를 지나는 순서
+
+왜 이 순서가 중요한가. 클러스터의 쓰기 지연 대부분이 이 경로의 디스크 fsync와 네트워크 왕복에서 생기기 때문이다.
+
+핵심 아이디어는 이렇다. 쓰기는 리더 한 곳에서만 받고, 과반이 로그에 기록해야 commit이며, commit된 뒤에야 MVCC 계층이 revision을 올린다.
+
+```mermaid
+sequenceDiagram
+    participant A as kube-apiserver
+    participant L as etcd leader
+    participant F as etcd followers
+    participant S as MVCC and bbolt
+    A->>L: 1. Txn(PUT, compare mod_revision)
+    L->>L: 2. append to WAL and fsync
+    L->>F: 3. AppendEntries
+    F-->>L: 4. ack (majority reached = commit)
+    L->>S: 5. apply: revision + 1, write new version
+    L-->>A: 6. response with new revision
+    S-->>A: 7. watch event to apiserver cache
+```
+
+단계별로 풀면 이렇다.
+
+- apiserver는 인증, 인가, 어드미션, 검증을 마친 요청을 etcd의 PUT 또는 Txn으로 바꿔 보낸다.
+- 리더는 엔트리를 자신의 Raft 로그(WAL, Write-Ahead Log)에 쓰고 fsync(커널 버퍼의 내용을 디스크에 확실히 내려쓰는 시스템 콜)한 뒤 팔로워에게 AppendEntries(리더가 로그 엔트리를 복제하는 Raft RPC)로 보낸다.
+- 과반이 로그에 기록하면 commit된다. 이 시점이 되어야 각 멤버가 엔트리를 상태 기계에 적용한다.
+- 적용 단계에서 revision이 1 올라가고, 키의 새 버전이 bbolt에 기록된다. 이전 버전은 지워지지 않는다.
+- 응답에 실린 새 revision이 오브젝트의 resourceVersion이 되고, 같은 revision의 이벤트가 watch 중인 apiserver 캐시로 간다.
+
+여기서 생기는 문제는 리더 디스크의 fsync 지연이다. 공유 디스크나 이웃 노이즈로 fsync가 느리면 heartbeat가 늦어 리더 교체가 반복되고, apiserver 요청이 timeout 난다. 이때는 etcd 메트릭 중 WAL fsync 지연(`etcd_disk_wal_fsync_duration_seconds`)과 리더 교체 횟수(`etcd_server_leader_changes_seen_total`)를 먼저 본다.
+
+Raft 자체의 리더 선출과 로그 복제는 [Raft 합의](/posts/cs/distributed/raft-consensus/)에서 자세히 다뤘고, WAL을 먼저 쓰고 fsync하는 내구성 원리는 [WAL과 ARIES 복구](/posts/cs/database/wal-aries-crash-recovery/)와 같다.
+
+## 3. 과반수와 멤버 수
+
+왜 멤버 수가 중요한가. 복제 비용과 장애 허용 수가 함께 움직이기 때문이다. Raft는 과반(quorum)이 확인해야 commit하므로, 멤버 $n$개일 때 필요한 과반과 허용 장애 수는 다음과 같다.
+
+$$
+\text{quorum} = \left\lfloor \frac{n}{2} \right\rfloor + 1, \qquad \text{tolerated failures} = n - \text{quorum}
+$$
+
+| 멤버 수 | 과반 | 허용 장애 |
+|---|---|---|
+| 1 | 1 | 0 |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+
+4노드는 3노드보다 허용 장애가 늘지 않고 매 쓰기가 기다릴 ack만 늘어난다. 그래서 etcd FAQ도 홀수 구성을 권한다. 네트워크가 둘로 갈려도 홀수면 과반을 가진 쪽이 반드시 하나 남는다. 5노드는 2대까지 견디지만 쓰기마다 더 많은 복제를 기다리므로 지연이 늘고, 쓰기는 리더 단일 경로라 읽기 확장에도 도움이 되지 않는다. 단일 멤버(kind의 control-plane 1개)는 항상 리더이고 과반이 1이라 복제 없이도 동작한다. 복제와 일관성 모델의 일반론은 [Raft 합의](/posts/cs/distributed/raft-consensus/)를 참고한다.
+
+## 4. compaction: 과거 버전을 논리적으로 버린다
+
+왜 필요한가. etcd는 변경 때마다 새 버전을 쌓고 이전 버전을 지우지 않는다. 그대로 두면 파일이 끝없이 커진다. 아이디어는 한 문장이다. compaction은 지정한 revision보다 오래된 이전 버전을 조회 불가로 만든다. 이 방식은 [MVCC와 스냅숏 격리](/posts/cs/database/mvcc-snapshot-isolation-write-skew/)의 "버전 보존 + 시점 조회"와 같은 구조다.
+
+patch 이전의 mod_revision을 `OLD`에 저장해 두면, compaction 전에는 `etcdctl get ... --rev=$OLD`로 그 시점의 값이 그대로 보인다. 이제 현재 revision까지 compact하고 같은 조회를 다시 한다.
+
+```bash
+etcdctl compact $CUR      # CUR = endpoint status의 현재 revision
+etcdctl get /registry/configmaps/lab-etcd/demo --rev=$OLD
+```
+
+compaction 뒤 마지막 명령은 `etcdserver: mvcc: required revision has been compacted` 오류를 낸다. Kubernetes에서는 같은 일이 watch에서 보인다. 오래된 resourceVersion으로 watch를 재개했는데 그 revision이 이미 compact됐다면 apiserver는 410 Gone을 돌려주고, 클라이언트는 로컬 캐시를 비우고 list부터 다시 해야 한다. 쿠버네티스 API 문서는 etcd 3을 쓰는 클러스터가 기본으로 최근 5분 동안의 변경을 보존한다고 적는다.
+
+compaction 주기는 두 곳에서 정해진다.
+
+- etcd 자체 설정은 `--auto-compaction-mode`(periodic 또는 revision)와 `--auto-compaction-retention`이다. 모드 기본값은 periodic이지만 retention 기본값이 0이라 etcd 자체 auto-compaction은 꺼져 있다. periodic에서 retention이 1시간보다 길면 1시간마다, 1시간 이하면 retention 주기마다 compaction한다. revision 모드는 5분마다 확인해 최신 revision에서 retention만큼 뺀 지점까지 compact한다(retention 1000, 최신 30000이면 29000).
+- kube-apiserver도 자체적으로 compaction을 요청한다. `--etcd-compaction-interval` 기본값은 5분이고 0이면 비활성화된다.
+
+주기를 짧게 하면 DB 증가는 억제되지만 watch 재개 시 과거 revision이 이미 없어 410 Gone, 즉 relist가 늘 수 있다.
+
+## 5. defrag: compaction이 줄이지 못하는 파일 크기
+
+왜 compaction만으로 부족한가. etcd의 backend는 bbolt라는 B+tree 기반 파일이고, compaction은 이 파일 안에서 논리적으로 버린 버전의 페이지를 빈 공간으로 표시할 뿐 파일 시스템에 돌려주지 않는다. etcd 공식 문서도 이 빈 공간은 backend가 재사용할 수 있지만 호스트 파일 시스템은 쓸 수 없다고 설명한다. 이 파일은 copy-on-write 방식으로 페이지를 쓰기 때문에 단편화되기 쉽고, 이 저장 구조는 [B-Tree와 LSM-Tree 비교](/posts/cs/database/b-tree-vs-lsm-tree/)에서 다룬 B+tree 계열이다.
+
+핵심은 defragmentation이 파일을 다시 써서 빈 페이지를 반환한다는 것이다. 상태를 그림으로 보면 이렇다.
+
+```text
+(1) after many writes     (2) after compaction     (3) after defrag
++--------------------+    +--------------------+    +--------------+
+| used  used  used   |    | used  free  used   |    | used  used   |
+| used  used  used   |    | free  free  used   |    +--------------+
+| used  used         |    | free  free         |    dbSize == dbSizeInUse
++--------------------+    +--------------------+
+dbSize = big              dbSize = big (same)
+dbSizeInUse = big         dbSizeInUse = small
+```
+
+크기 확인은 `etcdctl endpoint status -w json`에서 한다. `dbSize`는 파일 크기이고 `dbSizeInUse`는 실제 사용 크기라서, 둘의 차이가 defrag로 회수 가능한 공간이다. etcd 블로그의 예시에서는 dbSize가 5177344바이트, dbSizeInUse가 2039808바이트였다.
+
+defrag에는 운영상 주의점이 있다.
+
+- 멤버 단위로 실행하고 클러스터에 복제되지 않는다. `--cluster`를 주면 모든 멤버에 순서대로 실행한다.
+- 실행 중인 멤버는 읽기와 쓰기가 막힌다. 한 번에 하나씩 하는 것이 안전하다.
+- etcd 블로그는 v3.5.0 \~ v3.5.5의 온라인 defrag 중 크래시가 나면 데이터 불일치 위험이 있다고 경고하며, 멤버를 하나씩 내리고 `etcdutl defrag --data-dir`로 오프라인 수행하기를 권한다.
+
+## 6. NOSPACE: 디스크는 남았는데 쓰기가 막힌다
+
+왜 일어나는가. 한도는 디스크 여유가 아니라 backend 파일 크기 기준이다. `--quota-backend-bytes` 기본값은 2GiB이고 일반 환경의 권장 최대는 8GiB다. 어느 한 멤버라도 backend 파일이 이 값을 넘으면 etcd가 클러스터 전체에 NOSPACE 알람을 올리고, 클러스터는 키 읽기와 삭제만 받는 유지보수 모드가 된다. kubectl apply는 `etcdserver: mvcc: database space exceeded`로 실패한다. 읽기는 되는 경우가 많아서 원인을 놓치기 쉽다.
+
+compaction 직후에도 파일 크기는 그대로이므로 한도 계산은 바뀌지 않는다. 복구 순서는 이렇다.
+
+```mermaid
+flowchart TD
+    A[NOSPACE alarm raised] --> B[check dbSize vs dbSizeInUse]
+    B --> C[count keys by kind, find the cause]
+    C --> D[delete or stop the runaway objects]
+    D --> E[compact to current revision]
+    E --> F[defrag each member]
+    F --> G[alarm disarm]
+    G --> H[try a write]
+    H -->|ok| I[fix the root cause]
+    H -->|still NOSPACE| C
+```
+
+원문 실습은 etcd static pod 매니페스트에서 quota를 32MiB로 낮추고 700,000바이트짜리 ConfigMap을 반복해서 만들어 이 상태를 일부러 만든다. 반드시 실습용 kind 클러스터에서만 한다. 알람이 걸리면 `etcdctl alarm list`에 `alarm:NOSPACE`가 보이고, ConfigMap을 지우고 현재 revision까지 compact한 뒤 아래 두 단계로 마무리한다.
+
+```bash
+etcdctl defrag            # 파일을 다시 써서 크기를 줄인다
+etcdctl alarm disarm      # 알람을 직접 해제한다
+```
+
+알람은 공간을 확보해도 자동으로 풀리지 않으므로 `alarm disarm`을 직접 해야 한다. 근본 원인을 못 찾으면 재발한다. etcd 블로그의 진단 예시에서는 `/registry` 아래 키를 종류별로 세었더니 events가 971,223개로 pods 51,011개를 크게 앞질러 저장 공간 대부분을 차지했다. 이럴 때는 apiserver의 `--event-ttl`(기본 1h)이 바뀌었는지, CrashLoop 같은 이벤트 폭주 원인이 있는지부터 본다.
+
+## 7. 운영 선택지와 트레이드오프
+
+위 동작에서 나오는 선택지는 이렇게 정리된다.
+
+| 선택 | 얻는 것 | 잃는 것 |
+|---|---|---|
+| 3노드 대신 5노드 | 2대 장애까지 허용 | 쓰기마다 더 많은 ack, 지연과 운영 부담 증가 |
+| auto-compaction 짧은 주기 | DB 증가 억제 | 오래된 watch가 410 Gone으로 relist할 가능성 증가 |
+| quota 상향(권장 최대 8GiB) | NOSPACE까지 여유 | 원인 해결이 아니라 완화. bbolt가 파일을 mmap하므로 메모리 사용과 복구 시간이 늘 수 있다 |
+| 온라인 defrag | 멤버를 내리지 않는다 | 해당 멤버가 읽기와 쓰기를 못 하고, v3.5.0 \~ v3.5.5는 크래시 시 불일치 위험 |
+| 오프라인 etcdutl defrag | 위 위험 회피 | 멤버를 하나씩 정지해야 한다 |
+
+그 밖에 events 같은 쓰기 폭주 오브젝트를 `--etcd-servers-overrides=/events#...`로 별도 etcd에 분리하면 핵심 상태와 격리되지만 운영할 클러스터가 하나 늘어난다.
+
+## 결론
+
+etcd 쓰기 경로는 apiserver -> 리더 WAL fsync -> 팔로워 복제 -> 과반 commit -> revision 증가와 bbolt 기록의 순서다. 모든 변경이 전역 revision을 올리고, resourceVersion은 그 mod_revision에서 온다. compaction은 논리적으로 과거를 버릴 뿐이라 파일 크기는 defrag가 줄이며, quota 판단은 파일 크기 기준이라서 디스크가 남아도 NOSPACE가 걸린다. 장애를 만나면 크기 확인, 원인 객체 제거, compact, defrag, alarm disarm 순서로 복구한다.
+
+다음 글에서는 apiserver를 거쳐 오는 watch 이벤트를 컨트롤러가 어떻게 받아 일하는지 [컨트롤러, informer, 작업 큐](/posts/dev/kubernetes/controller-informer-workqueue/)로 이어서 본다.
+
+## 출처
+
+- [etcd blog: How to debug large db size issue?](https://etcd.io/blog/2023/how_to_debug_large_db_size_issue/)
+- [etcd docs: Maintenance](https://etcd.io/docs/v3.6/op-guide/maintenance/)
+- [etcd docs: System limits](https://etcd.io/docs/v3.6/dev-guide/limit/)
+- [etcd docs: Configuration options](https://etcd.io/docs/v3.6/op-guide/configuration/)
+- [etcd docs: FAQ](https://etcd.io/docs/v3.6/faq/)
+- [etcd docs: Metrics](https://etcd.io/docs/v3.6/metrics/)
+- [Kubernetes docs: kube-apiserver reference](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/)
+- [Kubernetes docs: Kubernetes API Concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/)

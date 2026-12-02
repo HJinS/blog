@@ -1,0 +1,280 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:35:00.000Z
+title: HPA 알고리즘, 비율 공식과 tolerance와 안정화 윈도우
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - hpa
+  - autoscaling
+  - controller
+description: HPA가 현재 메트릭과 목표의 비율로 replicas를 계산하고, tolerance와 안정화 윈도우와 속도 정책으로 흔들림을 줄이는 과정, 그리고 requests가 없으면 멈추는 이유를 따라간다.
+---
+
+## 개요
+
+HorizontalPodAutoscaler(HPA)는 Deployment 같은 워크로드의 replicas를 메트릭에 맞춰 자동으로 조정하는 컨트롤러다. 사용량이 목표의 1.8배면 파드를 1.8배로 늘린다는 단순한 비례 규칙이 핵심이다. 하지만 이 규칙에 흔들림을 막는 장치가 여러 겹 붙어 있어서, 장치를 모르면 "왜 안 늘어나지", "왜 안 줄어들지"를 설명할 수 없다.
+
+먼저 읽으면 좋은 글은 다음과 같다.
+
+- 클러스터 전체 구조와 kind 실습 환경: [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)
+- 컨트롤 루프가 동작하는 방식: [컨트롤러의 내부: informer, workqueue, reconcile](/posts/dev/kubernetes/controller-informer-workqueue/)
+- Utilization의 분모가 되는 requests: [requests와 limits, QoS 클래스, cgroup](/posts/dev/kubernetes/requests-limits-qos-cgroup/)
+- 직전 글: [NetworkPolicy: API 서버는 저장만, 차단은 CNI 에이전트가](/posts/dev/kubernetes/networkpolicy-enforcement/)
+
+이 글은 기준 버전을 Kubernetes v1.37로 하고, 수치와 기본값은 공식 HPA 문서로 확인한 값만 쓴다. 실습은 kind 클러스터에서 한 것을 바탕으로 하며, 클러스터 준비는 전체 지도를 따른다. metrics-server가 필요하다.
+
+## 1. HPA는 측정, 계산, 변경, 기동이 돌아가는 폐루프다
+
+왜 필요한가. 트래픽은 시간에 따라 변하는데 replicas를 사람이 고치면 늦다. 그래서 컨트롤러가 메트릭을 읽고 replicas를 대신 고친다.
+
+핵심 아이디어는 한 문장이다. HPA는 메트릭을 읽어 필요한 파드 수를 계산하고, 대상의 scale 서브리소스를 고치는 컨트롤 루프다. scale 서브리소스(scale subresource)는 Deployment 같은 리소스의 replicas만 따로 읽고 쓰게 해 주는 `/scale` 경로이고, HPA는 대상 종류를 몰라도 이 경로만으로 파드 수를 바꾼다.
+
+HPA 컨트롤러는 kube-controller-manager 안에서 돌고, 기본 15초마다(`--horizontal-pod-autoscaler-sync-period`) 한 번씩 메트릭을 조회해 계산한다. 이 루프는 연속 프로세스가 아니라 주기적으로 깨어나는 루프다.
+
+```mermaid
+sequenceDiagram
+  participant K as kubelet (cAdvisor)
+  participant M as metrics-server
+  participant A as kube-apiserver
+  participant H as HPA controller
+  participant D as Deployment
+  K->>M: 사용량 스크레이프
+  H->>A: metrics.k8s.io 조회 (15초마다)
+  A->>M: 집계 API 전달
+  M-->>H: 파드별 CPU, 메모리
+  H->>H: 필요한 replicas 계산
+  H->>A: scale 서브리소스 PATCH
+  A->>D: replicas 변경
+  D->>D: ReplicaSet, Pod 증감, 기동
+```
+
+이 루프에는 지연이 두 곳에 들어 있다. 하나는 사용량이 metrics-server에 반영되기까지의 측정 지연이고, 다른 하나는 새 파드가 스케줄되고 기동해서 Ready가 되기까지의 기동 지연이다. 새 파드의 사용량이 다시 측정되어야 다음 계산이 정확해진다.
+
+생기는 문제는 이 지연에서 나온다. 지연이 있는 폐루프에서 반응이 지나치게 크면 늘렸다 줄였다를 반복하며 진동한다. 이 글의 나머지는 HPA가 이 진동을 어떻게 누르는지에 대한 이야기다. 이런 구조를 피드백 제어라고 부르고, HPA는 그중 비례 제어에 데드밴드(tolerance)와 윈도우 필터를 얹은 형태로 볼 수 있다.
+
+## 2. Utilization은 사용량을 requests로 나눈 값이다
+
+왜 필요한가. "CPU 60%를 유지하라"는 목표를 적으려면 퍼센트의 분모가 정해져 있어야 한다.
+
+핵심 아이디어는 한 문장이다. `type: Utilization`의 분모는 limits도 노드 CPU도 아닌 파드의 `resources.requests`다.
+
+메트릭은 이렇게 모인다. kubelet이 cAdvisor 기반 사용량을 제공하고, metrics-server가 이를 모아 `metrics.k8s.io` API로 노출한다. HPA 컨트롤러는 이 API(또는 custom, external metrics API)를 조회한다.
+
+| 목표 유형 | 계산에 쓰는 값 | requests 필요 여부 |
+|---|---|---|
+| Utilization | 파드 평균 사용량 / requests | 필요 |
+| AverageValue | 파드 평균 사용량 그대로 | 불필요 |
+| custom, external 메트릭 | 어댑터가 제공하는 값 (RPS, 큐 길이 등) | 불필요 |
+
+예를 들어 한 파드가 requests 100m인데 실제로 200m를 쓰면 Utilization은 200%다. 같은 200m를 쓰는데 requests가 2코어인 앱은 10%로 보인다. "목표 60%"라는 숫자의 의미가 requests에 따라 완전히 달라진다.
+
+실습에서 이 분모를 눈으로 확인한다. 아래처럼 `limits`를 200m, `requests`를 100m으로 둔 파드가 계속 CPU를 태우게 한다.
+
+```yaml
+resources:
+  requests: { cpu: 100m }
+  limits: { cpu: 200m }   # 사용량은 200m에서 막히므로 Utilization = 200%
+```
+
+HPA가 읽는 원본 JSON은 다음 명령으로 볼 수 있고, `usage.cpu`를 requests로 나눈 값이 Utilization이다.
+
+```bash
+kubectl get --raw "/apis/metrics.k8s.io/v1beta1/namespaces/lab-hpa/pods"
+```
+
+생기는 문제는 requests 자체의 품질이다. 50m으로 적은 앱은 조금만 써도 200%가 되고, 너무 크게 적은 앱은 한참 써도 낮게 나온다. requests가 아예 없으면 분모가 없어서 아예 계산이 불가능하다. 이 경우는 7절에서 다시 본다.
+
+## 3. 비율 공식: ceil(현재 replicas x 현재값 / 목표값)
+
+왜 필요한가. "얼마나 늘릴지"를 정하는 규칙이 있어야 한다.
+
+핵심 아이디어는 한 문장이다. 현재 값이 목표의 몇 배인지 비율을 구하고, 현재 replicas에 곱해 올림한다.
+
+공식 문서의 공식은 다음과 같다.
+
+$$
+\text{desiredReplicas} = \left\lceil \text{currentReplicas} \times \frac{\text{currentMetricValue}}{\text{desiredMetricValue}} \right\rceil
+$$
+
+숫자로 따라가 보자. 파드 4개의 평균 CPU Utilization이 90%이고 목표가 50%라면 비율은 1.8이다. 4 x 1.8 = 7.2이므로 올림해서 8개가 목표다. 반대로 비율이 0.5라면 절반으로 줄인다. 메트릭이 여러 개면 각각 계산한 값 중 최댓값을 쓴다.
+
+```mermaid
+flowchart TD
+  A[메트릭 조회] --> B[삭제 중, Failed 파드 제외]
+  B --> C[미준비, 메트릭 없는 파드 보정]
+  C --> D[비율 = 현재값 / 목표값]
+  D --> E{비율이 tolerance 안인가}
+  E -- 예 --> F[변경 없음]
+  E -- 아니오 --> G[ceil 로 새 목표 계산]
+  G --> H[안정화 윈도우와 속도 정책 적용]
+  H --> I[min, max 범위로 자르기]
+  I --> J[scale 서브리소스 갱신]
+```
+
+위 순서가 한 번의 계산 사이클이다. 이 절은 D와 G 단계를 다뤘고, 나머지는 이어지는 절에서 하나씩 본다.
+
+실습에서 이 공식의 결과를 볼 수 있다. 파드 1개가 200%를 쓰고 목표가 50%이면 비율은 4.0이고 ceil(1 x 4.0) = 4다. 4개가 된 뒤에도 비율이 여전히 4.0이면 목표는 16이지만 `maxReplicas: 8`에서 잘려 8이 된다.
+
+```bash
+kubectl -n lab-hpa get hpa burn -w
+kubectl -n lab-hpa describe hpa burn | sed -n '/Conditions/,$p'
+```
+
+원문 실습 기준으로 `describe`의 Conditions에서 `ScalingLimited=True`, reason `TooManyReplicas`가 보이면 계산 결과가 `maxReplicas`로 잘렸다는 직접 증거다. Events의 원인 문구가 "percentage of request"인 점도 분모가 requests라는 증거다.
+
+생기는 문제는 비례 제어의 한계다. 이득이 크면(비율을 그대로 곱하면) 지연이 있는 루프에서 진동한다. 다음 절의 tolerance가 첫 번째 제동 장치다.
+
+## 4. tolerance: 1.0 근처의 작은 변동은 무시한다
+
+왜 필요한가. 사용량은 항상 조금씩 흔들린다. 비율이 1.03이 될 때마다 파드를 하나씩 늘리면 루프가 쉴 새 없이 움직인다.
+
+핵심 아이디어는 한 문장이다. 비율이 1.0에서 tolerance 안에 있으면 계산을 건너뛴다. 기본값은 0.1(10%)이다.
+
+```
+ratio = currentMetricValue / desiredMetricValue
+
+  0.5      0.9   1.0   1.1                 1.8      2.5
+   |--------|-----|-----|-------------------|--------|
+   scale    [ dead band ]                    scale
+   down     no change (tolerance 0.1)        up
+
+   ratio 1.05, 4 pods -> inside the band  -> keep 4
+   ratio 1.80, 4 pods -> outside the band -> ceil(4 x 1.8) = 8
+```
+
+10%라는 폭은 파드 수가 클수록 커진다. 파드가 1000개면 10%는 100개이므로, 변동이 100개 분량이 될 때까지 아무 일도 일어나지 않는다. 파드 수가 많은 워크로드에서 "목표에 못 미치는데 왜 안 늘지"라는 의문은 대개 여기서 나온다.
+
+기본 tolerance는 클러스터 전체 플래그 `--horizontal-pod-autoscaler-tolerance` 하나뿐이었다. 지금은 HPA마다 방향별로 정할 수 있다.
+
+```yaml
+behavior:
+  scaleUp:
+    tolerance: 0.05   # 목표보다 5% 이상 높을 때만 확장 고려
+```
+
+공식 문서 기준으로 이 기능(`HPAConfigurableTolerance`)은 v1.33에서 처음 나왔고 v1.37부터 stable이며, 더 이상 끌 수 없고 기능 게이트를 설정해도 무시된다. 값을 적지 않으면 클러스터 전체 기본값 10%가 적용된다.
+
+생기는 문제는 반대편이다. tolerance가 넓으면 둔해지고 좁으면 예민해진다. 정답은 없고 워크로드의 파드 수와 메트릭의 흔들림에 맞춰 고른다.
+
+## 5. 준비 안 된 파드와 메트릭 없는 파드는 보수적으로 센다
+
+왜 필요한가. 스케일 업 직후에는 새 파드가 아직 Ready가 아니고 메트릭도 없다. 이들을 그대로 평균에 넣으면 평균이 왜곡된다.
+
+핵심 아이디어는 한 문장이다. 비율을 구하기 전에 대상 파드를 걸러내고, 빠진 파드는 변화를 줄이는 방향으로 가정한다.
+
+공식 문서가 설명하는 처리는 다음과 같다.
+
+| 파드 상태 | 처리 |
+|---|---|
+| 삭제 중(`deletionTimestamp`)이거나 Failed | 계산에서 제외 |
+| 메트릭이 없는 파드 | 따로 빼 두었다가 비율 보정에 사용 |
+| 아직 Ready가 아닌 파드 | 따로 빼 두었다가 비율 보정에 사용 |
+
+그다음 단계가 핵심이다. 메트릭이 빠진 파드가 있으면 평균을 보수적으로 다시 계산한다. 스케일 다운 판단에서는 그 파드가 목표의 100%를 쓴다고, 스케일 업 판단에서는 0%를 쓴다고 가정한다. 준비 안 된 파드가 있고 원래 스케일 업이었다면 그 파드는 0%로 본다. 이렇게 다시 계산한 비율이 방향이 뒤집히거나 tolerance 안에 들어오면 아무 것도 하지 않는다.
+
+```
+scale up from 1 pod (200% each, target 50%)
+
+ step 1  1 pod  : ratio 4.0 -> want 4
+ step 2  4 pods : 3 new pods have no metrics -> assumed 0%
+                  average drops to about 50% -> ratio near 1.0
+                  -> inside tolerance, keep 4
+ step 3  4 pods : metrics arrive, ratio 4.0 -> want 16
+                  clipped by maxReplicas -> 8
+```
+
+위 흐름은 원문 실습에서 `kubectl get hpa -w`로 관찰한 패턴이다. 중간에 TARGETS가 100%로 낮아져 보이는 구간이 있는 것은 새 파드가 0%로 평균에 들어갔기 때문이다. 정확한 타이밍은 metrics-server 주기와 파드 기동 속도에 따라 달라진다.
+
+기동 직후의 CPU 폭주도 걸러야 한다. 공식 문서 기준으로 두 개의 클러스터 전체 플래그가 있다.
+
+- `--horizontal-pod-autoscaler-cpu-initialization-period`(기본 5분): 파드 시작 후 이 기간 동안 CPU 사용량은 무시한다. 단 파드가 Ready이고 샘플이 Ready인 동안에 전부 수집된 경우는 예외다. JVM 워밍업 같은 일시적 폭주를 제외하려는 장치다.
+- `--horizontal-pod-autoscaler-initial-readiness-delay`(기본 30초): 시작 직후 Ready와 Unready를 오가는 파드를 아직 초기화 중으로 취급한다.
+
+생기는 문제는 이 보수성의 부작용이다. 노드가 부족해 새 파드가 Pending에 머물면 0%로 가정된 파드가 평균을 낮춰서 다음 계산이 부족한 채로 유지될 수 있다.
+
+## 6. behavior: 안정화 윈도우와 속도 정책이 변화량을 제한한다
+
+왜 필요한가. 올릴 때와 내릴 때의 비용이 다르다. 용량이 모자라면 바로 지연과 오류로 이어지지만, 용량이 남으면 돈만 더 든다.
+
+핵심 아이디어는 한 문장이다. 계산된 목표를 곧바로 쓰지 않고, 최근 추천값의 극값을 고르고 속도 상한으로 한 번 더 자른다.
+
+**안정화 윈도우**는 최근 계산한 추천값을 기록해 두고 방향별로 극값을 고른다. scale-down은 윈도우 안의 최댓값을, scale-up은 윈도우 안의 최솟값을 채택한다. 기본 윈도우는 scale-down 300초, scale-up 0초다. scale-up이 0초이므로 올릴 때는 즉시 반영된다.
+
+```
+scale-down window = 300s, recommendation per 15s tick
+
+ recommend:  10   8   6   9   5   4
+ time:      -250 -200 -150 -100 -50  now
+             ^                        ^
+             max in window = 10       now recommends 4
+             -> HPA keeps 10 replicas
+```
+
+사용량이 뚝 떨어져 추천값이 4가 되어도, 윈도우 안에 10이 남아 있으면 10을 유지한다. 일시적인 하락에 속아 파드를 줄였다가 다시 늘리는 낭비를 막는다. 실습에서도 윈도우를 60초로 줄여 두고 부하를 끄면, 8개 상태가 약 60초 유지된 뒤 줄어드는 것을 볼 수 있다.
+
+```yaml
+behavior:
+  scaleDown:
+    stabilizationWindowSeconds: 60   # 기본 300초를 실습용으로 단축
+```
+
+원문 실습은 윈도우만 줄이고 속도 정책은 기본값으로 둔다. 기본 scale-down 정책은 15초마다 최대 100%를 허용하므로, 60초가 지나면 8개에서 `minReplicas`인 1개까지 한 번에 내려간다. 클러스터 전체의 기본 윈도우 300초는 kube-controller-manager의 `--horizontal-pod-autoscaler-downscale-stabilization` 플래그로 바뀐다.
+
+**속도 정책**은 한 주기에 바꿀 수 있는 양의 상한이다. 공식 문서의 기본값은 다음과 같다.
+
+| 방향 | 안정화 윈도우 | 정책 | selectPolicy |
+|---|---|---|---|
+| scale-up | 0초 | 15초마다 +100% 또는 +4개 | Max (둘 중 큰 쪽) |
+| scale-down | 300초 | 15초마다 최대 100% | 정책이 하나 |
+
+1에서 시작하면 한 번에 최대 +4개까지(1 + max(1, 4) = 5) 허용되므로 목표 4는 그대로 통과한다. 4에서 시작하면 +4와 +100%(4개)가 같아 8까지다. `selectPolicy`를 `Min`으로 두면 가장 작은 변화를 허용하는 정책을, `Disabled`로 두면 그 방향의 스케일을 막는다.
+
+마지막으로 결과를 `minReplicas`와 `maxReplicas`로 자르고, 한계에 걸리면 `ScalingLimited` condition이 켜진다. 이후 Deployment -> ReplicaSet -> Pod는 평범한 reconcile이다.
+
+생기는 문제는 느린 내림이다. 기본 300초 때문에 부하가 끝난 뒤에도 5분 가까이 파드가 남아서 "안 줄어든다"로 보인다. 이것은 고장이 아니라 설계다.
+
+## 7. 실제로 막히는 경우: requests 누락과 그 밖의 패턴
+
+왜 필요한가. 지금까지의 규칙을 알면 증상에서 원인으로 거꾸로 갈 수 있다.
+
+핵심 아이디어는 한 문장이다. 증상은 `kubectl describe hpa`의 Conditions와 Events에서 먼저 읽는다.
+
+가장 흔한 것이 requests 누락이다. Utilization을 목표로 쓰는데 requests가 없으면 분모가 없어서 HPA는 아무것도 하지 못한다. 파드가 CPU를 100% 쓰고 있어도 마찬가지다. 실습에서는 TARGETS가 `<unknown>/50%`로 나오고 `ScalingActive=False`, reason `FailedGetResourceMetric`, 메시지는 "missing request for cpu"다.
+
+```bash
+kubectl -n lab-hpa describe hpa noreq | sed -n '/Conditions/,$p'
+kubectl -n lab-hpa set resources deploy/noreq --requests=cpu=100m
+```
+
+진단 순서는 describe의 ScalingActive와 Events, 다음으로 `kubectl top pod`로 metrics API가 살아 있는지, 마지막으로 파드의 requests 유무다. 파드 단위 Resource 메트릭은 사이드카를 포함해 모든 컨테이너에 requests가 필요하다. 컨테이너 단위로 보려면 `ContainerResource` 타입을 쓴다. requests를 넣으면 롤아웃된 새 파드부터 값이 계산된다.
+
+그 밖에 규칙에서 곧바로 도출되는 패턴을 정리한다.
+
+| 패턴 | 원인 | 확인할 곳 |
+|---|---|---|
+| TARGETS가 `<unknown>` | requests 없음, metrics-server 문제, 첫 수집 전 | Conditions, `kubectl top pod`, apiservice |
+| 늘렸는데 오류가 계속됨 | 새 파드가 Pending, 이미지 풀과 기동 지연, readiness 전, 하류(DB) 병목 | 파드 Events, Ready 상태 |
+| 더 안 늘어남 | `maxReplicas` 도달 | ScalingLimited |
+| apply 때마다 파드 수가 리셋됨 | 매니페스트에 `spec.replicas`가 고정되어 있음 | 매니페스트에서 replicas 제거 |
+| 파드는 늘었는데 요청을 못 받음 | `maxReplicas`가 클러스터 수용량보다 큼 | Pending 파드 수 |
+
+HPA와 다른 오토스케일러의 역할도 구분해 두면 도움이 된다. HPA는 replicas를 바꾸고, VPA는 requests와 limits를 바꾸며, 노드 오토스케일러는 노드 수를 바꾼다. VPA가 requests를 바꾸면 Utilization의 분모가 바뀌므로 같은 CPU 지표에 HPA와 VPA를 함께 쓰면 서로 방해할 수 있고, 보통 한쪽은 다른 지표를 쓰도록 나눈다. 새 노드가 준비되는 데는 시간이 걸리고, 그동안 HPA가 만든 파드는 Pending으로 남는다.
+
+0까지 내리는 것은 별개의 기능이다. 공식 문서 기준으로 object나 external 메트릭을 쓰는 HPA는 `minReplicas: 0`을 둘 수 있고, 이 기능은 v1.37부터 beta이며 기본으로 켜져 있다. CPU나 메모리 같은 Resource 메트릭만으로는 0까지 내려가지 못한다.
+
+## 결론
+
+HPA는 현재 값과 목표 값의 비율을 현재 replicas에 곱해 올림하는 비례 제어기다. 그 위에 네 겹의 완충이 붙는다. tolerance가 1.0 근처의 작은 변동을 무시하고, 준비 안 된 파드와 메트릭 없는 파드는 변화를 줄이는 쪽으로 가정하며, 안정화 윈도우가 최근 추천값의 극값을 고르고, 속도 정책이 한 주기의 변화량을 제한한다. 올릴 때는 빠르게, 내릴 때는 느리게 움직이도록 비대칭으로 설계된 것도 같은 맥락이다.
+
+실무에서 가장 자주 만나는 함정은 requests다. Utilization의 분모가 requests라서, requests가 없으면 HPA는 멈추고, requests가 부정확하면 목표 퍼센트의 의미가 흔들린다. 증상이 나오면 Conditions와 Events에서 시작한다.
+
+다음 글에서는 노드를 비우는 drain이 왜 안전하게 진행되기도 하고 멈추기도 하는지, 자발적 중단을 제한하는 [PodDisruptionBudget과 Eviction API](/posts/dev/kubernetes/pdb-eviction-drain/)를 본다.
+
+## 출처
+
+- [Horizontal Pod Autoscaling - Kubernetes](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/)
+- [HPA Walkthrough - Kubernetes](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/)
+- [Resource metrics pipeline - Kubernetes](https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/)
+- [kube-controller-manager 플래그 - Kubernetes](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/)

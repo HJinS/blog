@@ -1,0 +1,223 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:38:00.000Z
+title: 데이터베이스 복제와 페일오버
+featured: false
+draft: false
+tags:
+  - database
+  - replication
+  - failover
+  - semi-sync
+description: 비동기·반동기·동기 복제가 커밋 응답 시점에서 어떻게 갈리는지, 복제 지연이 만드는 이상 현상과 페일오버 유실이 어떻게 생기는지 DB 실무 관점으로 이해한다.
+---
+
+## 개요
+
+[앞 글](/posts/cs/database/wal-aries-crash-recovery/)에서 WAL이 한 노드의 크래시에서 데이터를 되살리는 과정을 봤다. 이번 글은 노드 하나가 아예 사라져도 데이터를 잃지 않으려면 그 로그를 다른 노드에 어떻게 보내고 무엇을 기다려야 하는지를 다룬다. 복제의 일반 원리와 CAP, PACELC는 [복제의 기초와 CAP, PACELC](/posts/cs/distributed/replication-cap-pacelc/)에서 다뤘다. 이 글은 MySQL과 PostgreSQL 같은 DB가 실제로 어떤 설정으로 그 선택을 노출하는지에 집중한다.
+
+이 글이 답하는 질문은 세 가지다.
+
+- primary는 커밋 성공을 돌려주기 전에 replica의 무엇을 기다리는가?
+- replica에서 읽으면 왜 방금 쓴 글이 사라져 보이고, 어떻게 막는가?
+- 페일오버하면 어떤 커밋이 사라지고, 자동 페일오버는 언제 위험해지는가?
+
+여기서 단일 리더 복제(single-leader replication)는 쓰기를 primary 한 노드만 받고, 그 노드의 변경 로그(MySQL의 binlog, PostgreSQL의 WAL)를 replica가 같은 순서로 재적용하는 방식이다. 핵심 질문은 하나다. 기다리는 양이 지연(latency)과 유실 가능성을 맞바꾼다.
+
+---
+
+## 1. 커밋 한 건이 지나가는 네 지점
+
+커밋 하나는 네 지점을 순서대로 지난다. primary의 로그 flush, replica의 로그 수신(OS에 write), replica의 로그 flush(디스크에 기록), replica의 적용(apply)이다. 이 지점 중 어디까지 확인하고 클라이언트에게 성공을 돌려주는가가 복제 모드의 전부다. 아래 표는 각 지점에서 응답하는 대표 설정이다. 설정 이름은 4절과 5절에서 설명한다.
+
+```text
+ step  event                       ack here (example setting)
+ ----  --------------------------  --------------------------------
+ 1     primary log flush           async, PG local
+ 2     replica log written (OS)    PG remote_write
+ 3     replica log flushed (disk)  MySQL semi-sync, PG on
+ 4     replica applied             PG remote_apply
+
+ lower row = higher commit latency, fewer commits lost on failover
+```
+
+replica의 적용은 수신보다 항상 뒤에 온다. 로그를 받는 일은 디스크에 쓰면 끝나지만, 적용은 그 로그를 읽어 데이터를 다시 실행하는 일이라 시간이 더 걸린다. 이 차이가 6절의 이상 현상을 만든다.
+
+---
+
+## 2. 로그가 replica까지 가는 길
+
+replica는 primary에 연결해 "나는 로그 위치 X까지 받았다"를 알리고, primary는 그 뒤의 레코드를 스트리밍한다. 위치는 MySQL에서는 binlog 파일과 오프셋 또는 GTID 집합, PostgreSQL에서는 LSN이다. LSN은 [WAL 글](/posts/cs/database/wal-aries-crash-recovery/)에서 본 로그 순번과 같은 개념이다.
+
+```mermaid
+flowchart LR
+  A[primary 트랜잭션 로그 기록] --> B[primary 로그 flush]
+  B --> C[로그 스트리밍]
+  C --> D[replica 로그 쓰기와 flush]
+  D --> E[적용 스레드가 데이터에 재실행]
+```
+
+수신(D)과 적용(E)은 별도 단계다. 적용 스레드가 단일이면 primary에서 병렬로 실행된 트랜잭션을 replica에서는 직렬로 따라가야 하므로 복제 지연(replication lag)이 쌓이기 쉽다. 수백만 행을 지우는 큰 트랜잭션 하나는 replica에서도 비슷한 시간 동안 적용을 막는다. 수신된 로그가 아직 적용되지 않은 양이 곧 6절에서 보는 stale 읽기의 크기다.
+
+---
+
+## 3. 비동기 복제와 유실
+
+비동기 복제에서 primary는 자기 로그를 flush하면 바로 클라이언트에게 응답한다. 가장 빠르지만, 응답한 뒤 로그를 replica에 보내기 전에 primary가 죽으면 그 커밋은 replica에 없다.
+
+```text
+time ---------------------------------------------------->
+primary  | commit k | ack k | commit k+1 | ack k+1 | CRASH
+replica  |  recv k  |       |  (not yet received k+1)
+                                                     ^
+                          failover here: k+1 is gone, client saw OK
+```
+
+클라이언트는 성공 응답을 받았는데 승격된 replica에는 그 데이터가 없다. 유실 가능한 양은 그 순간의 복제 지연만큼이다. 이 유실 허용치를 RPO(recovery point objective, 허용 가능한 데이터 손실 범위)라고 부른다. 비동기는 RPO가 0이 아니다.
+
+---
+
+## 4. 반동기 복제: AFTER_SYNC와 AFTER_COMMIT
+
+반동기(semi-synchronous) 복제는 replica가 로그를 받아 자기 로그에 flush했다는 확인(ACK)만 기다린다. MySQL 문서에 따르면 replica는 트랜잭션의 이벤트를 relay log(replica가 받은 로그를 쌓아 두는 파일)에 쓰고 디스크에 flush한 뒤에야 ACK를 보낸다. 적용까지는 기다리지 않는다. 기다리는 replica 수는 `rpl_semi_sync_source_wait_for_replica_count`로 정하고 기본값은 1이다.
+
+MySQL 문서 기준으로 기본 대기 지점은 binlog를 디스크에 sync한 뒤, 스토리지 엔진에 커밋하기 전이다. 대기 지점은 `rpl_semi_sync_source_wait_point` 변수로 바꿀 수 있고, 값은 `AFTER_SYNC`와 `AFTER_COMMIT`이다.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant P as primary
+  participant R as replica
+  C->>P: COMMIT
+  P->>P: binlog flush
+  P->>R: send events
+  R->>R: relay log flush
+  R-->>P: ACK
+  P->>P: engine commit
+  P-->>C: OK
+  R->>R: apply later
+```
+
+위 그림이 `AFTER_SYNC` 순서다. ACK가 오기 전에는 엔진에 커밋하지 않으므로 다른 세션도 그 값을 볼 수 없다. `AFTER_COMMIT`은 엔진 커밋을 먼저 하고 ACK를 기다린다.
+
+| 대기 지점 | 엔진 커밋과 ACK의 순서 | ACK 대기 중 다른 세션이 값을 읽는가 | primary 크래시 후 승격 시 |
+|---|---|---|---|
+| AFTER_SYNC | ACK 뒤에 엔진 커밋 | 못 읽는다 | 아무도 본 적 없는 값만 사라진다 |
+| AFTER_COMMIT | 엔진 커밋 뒤에 ACK 대기 | 읽을 수 있다 | 누군가 이미 읽은 값이 사라질 수 있다 |
+
+`AFTER_COMMIT`의 틈이 위험한 이유는 읽힌 값이 사라지기 때문이다. 어떤 세션이 방금 커밋된 값을 읽고 그 결과로 다른 일을 했는데, primary가 죽고 ACK를 못 준 replica가 승격되면 그 값은 세상에서 없었던 일이 된다.
+
+---
+
+## 5. 반동기의 강등과 PostgreSQL의 선택지
+
+반동기에는 조용한 함정이 있다. 정해진 시간 안에 ACK가 오지 않으면 primary는 비동기 복제로 강등된다. 타임아웃은 `rpl_semi_sync_source_timeout`이고, MySQL 8.4 문서 기준 기본값은 10000ms(10초)다. replica가 다시 따라잡으면 반동기로 돌아온다. 겉으로는 쓰기 지연이 10초 튀었다가 정상화되는 것으로 보이지만, 그 순간부터 페일오버 시 유실이 가능한 상태다. MySQL은 `Rpl_semi_sync_source_status` 상태 변수로 현재 반동기가 동작 중인지(1) 비동기로 강등됐는지(0) 알려 준다. 이 값을 모니터링하지 않으면 강등을 모른다.
+
+PostgreSQL은 같은 선택을 `synchronous_commit`으로 노출한다. `synchronous_standby_names`가 설정되어 있을 때 값에 따라 기다리는 지점이 달라진다. 비어 있으면 `on`과 `off` 외의 값은 모두 로컬 flush와 같다.
+
+| 설정 | 기다리는 것 | standby PG 크래시 후 보존 | standby OS 크래시 후 보존 | standby 쿼리에서 보임 |
+|---|---|---|---|---|
+| remote_apply | standby의 적용 | 예 | 예 | 예 |
+| on (기본) | standby의 디스크 flush | 예 | 예 | 아니오 |
+| remote_write | standby의 OS write | 예 | 아니오 | 아니오 |
+| local | 로컬 flush만 | 아니오 | 아니오 | 아니오 |
+| off | 기다리지 않음 | 아니오 | 아니오 | 아니오 |
+
+`off`는 최대 `wal_writer_delay`의 세 배 정도 최근 커밋을 잃을 수 있지만 DB 일관성은 깨지지 않는다. 최근 커밋이 깔끔하게 취소된 것과 같은 상태가 된다. `synchronous_commit`은 트랜잭션 안에서 바꿀 수 있어서 결제는 `on`, 로그성 쓰기는 `off`처럼 섞어 쓸 수 있다. MySQL 반동기가 ACK를 받는 "relay log flush"는 PostgreSQL의 `on`과 대응된다. 두 방식 모두 적용은 기다리지 않는다.
+
+---
+
+## 6. replica 읽기와 복제 지연 이상 현상
+
+적용이 응답보다 늦는 모든 모드(`remote_apply` 제외)에서 replica 읽기는 과거를 본다. 읽기를 replica로 분산하는 구조라면 다음 이상 현상이 생긴다.
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant P as primary
+  participant R as replica lag 2s
+  U->>P: INSERT comment, COMMIT
+  P-->>U: OK
+  U->>R: refresh, SELECT
+  R-->>U: no comment yet
+  Note over R: applied 2 seconds later
+```
+
+반동기와 PostgreSQL `on`에서도 이 현상은 막히지 않는다. 둘 다 replica의 적용을 기다리지 않기 때문이다.
+
+| 이상 현상 | 증상 | 대표 대책 |
+|---|---|---|
+| read-your-writes 위반 | 방금 쓴 댓글이 새로고침하면 사라진다 | 쓴 직후 일정 시간은 primary에서 읽기 |
+| monotonic reads 위반 | 요청마다 다른 replica로 가서 시간이 거꾸로 흐른다 | 사용자별로 replica를 고정(sticky) |
+| consistent prefix 위반 | 인과 순서가 있는 두 쓰기가 다른 순서로 보인다 | 샤딩이나 다중 리더에서 생기며 단일 스트림에서는 드물다 |
+
+더 정밀한 대책은 쓴 위치를 들고 다니는 것이다. 쓰기 응답에 GTID나 LSN을 담아 두고, 다음 읽기는 그 위치까지 적용을 마친 replica에서만 처리한다.
+
+MySQL에는 replica가 주어진 GTID 집합을 적용할 때까지 기다리는 `WAIT_FOR_EXECUTED_GTID_SET()` 함수가 있다. PostgreSQL에서는 standby의 `pg_last_wal_replay_lsn()`(마지막으로 재적용한 위치)을 쓴 위치와 비교하는 방법을 쓴다.
+
+현재 PostgreSQL 문서(19)는 이 창을 "Read-Your-Writes Consistency" 절에서 따로 다루며, 커밋 뒤 primary에서 `pg_current_wal_insert_lsn()`으로 위치를 얻고 standby에서 `WAIT FOR LSN` 명령으로 재적용이 그 위치에 닿을 때까지 기다리는 절차를 안내한다. 이 명령은 최신 버전 문서에 있는 기능이므로 쓰는 버전의 문서를 확인해야 한다. 가장 단순한 해결은 `remote_apply`지만 커밋 지연이 가장 크다.
+
+---
+
+## 7. 동기 복제의 가용성 비용과 페일오버
+
+기다릴수록 유실은 줄지만 가용성은 떨어진다. 커밋이 standby의 응답을 기다리면 standby 장애와 네트워크 지연이 곧 primary 쓰기 장애가 된다. PostgreSQL에서 동기 standby가 하나뿐이고 그것이 죽으면 `on` 모드의 커밋은 대기에 빠진다. 반동기는 타임아웃 후 강등으로 이 문제를 피하는 대신 유실 가능성을 받아들인다.
+
+완화책은 세 가지다. 동기 standby를 여러 대 두고 일부만 확인하는 쿼럼 설정, 반동기처럼 타임아웃 후 강등, 그리고 과반수만 기다리는 합의 기반 복제다.
+
+PostgreSQL 문서의 쿼럼 예시는 `synchronous_standby_names = 'ANY 2 (s1, s2, s3)'`이다. 이렇게 두면 커밋은 s1, s2, s3 중 아무 두 대의 응답을 기다리고, 한 대가 죽어도 쓰기가 멈추지 않는다. standby s4가 하나 더 붙어 있어도 목록에 없으므로 비동기 standby로 동작한다. 쿼럼의 일반 원리는 [일관성 모델과 쿼럼](/posts/cs/distributed/consistency-models-quorum/)에서, 합의 복제는 [Raft](/posts/cs/distributed/raft-consensus/)에서 다뤘다.
+
+| 방식 | 기다리는 것 | primary 단독 장애 시 유실 | 쓰기 가용성 |
+|---|---|---|---|
+| 비동기 | 로컬 flush | 지연만큼 가능 | 높음 |
+| 반동기(AFTER_SYNC) | replica 1대의 relay log flush | 강등 전까지 없음 | 타임아웃 후 강등 |
+| PG on, 동기 standby 1대 | standby의 디스크 flush | 없음 | standby 장애 시 대기 |
+| 합의 기반 | 과반수의 로그 flush | 없음 | 과반수가 살아 있으면 유지 |
+
+페일오버에는 별도의 함정이 있다. 반동기를 켰는데도 데이터가 사라지는 경우는 대체로 셋 중 하나다. 비동기로 강등된 상태였거나, ACK를 준 replica가 아닌 다른 replica를 승격했거나(ACK는 최소 1대일 뿐이다), 승격 대상이 받은 로그를 다 적용하기 전에 쓰기를 받았거나다. 그래서 가장 앞선 replica를, 적용을 끝낸 뒤에 승격해야 한다. 승격 뒤에 옛 primary가 돌아오면 새 primary에 없는 커밋을 가진 분기된 이력이 생긴다. 이때는 쓰기를 막는 펜싱(fencing)으로 두 primary의 동시 쓰기를 차단하고, 옛 primary를 그대로 replica로 붙이지 않고 새 primary 기준으로 재구축해야 한다.
+
+MySQL 문서도 `AFTER_SYNC`에서 크래시 후 replica로 페일오버한 경우 옛 source는 재시작하지 말고 버려야 한다고 쓴다. 옛 source의 binlog에는 엔진 커밋 전이던 트랜잭션이 남아 있어, binlog 복구 뒤 그것이 반영되면 replica와 충돌하기 때문이다.
+
+---
+
+## 8. 사례: GitHub 2018-10-21 장애
+
+비동기 복제와 자동 페일오버가 만나면 어떻게 되는지 GitHub의 장애 분석이 보여 준다. 22:52 UTC에 동부 네트워크 허브와 동부 주 데이터센터 사이의 연결이 광장비 교체 작업 중 끊겼고, 43초 만에 복구됐다. 그 사이 MySQL 토폴로지 관리 도구 Orchestrator가 서부 데이터센터의 노드를 primary로 승격했고, 연결이 돌아온 뒤에는 앱이 서부 primary로 쓰기를 시작했다. 그런데 동부 primary에는 서부로 아직 복제되지 않은 쓰기가 남아 있었다. 양쪽이 서로 상대에게 없는 쓰기를 갖게 되어 안전하게 합칠 수 없었고, GitHub는 데이터 정합성을 우선해 백업 복원과 재복제를 택하면서 서비스 저하가 24시간 11분 이어졌다.
+
+```mermaid
+flowchart TD
+  A[43초 연결 단절] --> B[서부 replica를 primary로 승격]
+  B --> C[동부의 미복제 쓰기가 고립]
+  C --> D[양쪽에서 쓰기 진행으로 이력 분기]
+  D --> E[되돌리기 불가]
+  E --> F[백업 복원과 재복제]
+  F --> G[24시간 11분 후 정상]
+```
+
+후속 조치에는 Orchestrator가 지역 경계를 넘어 primary를 승격하지 못하게 하는 설정 변경이 들어 있다. 분석 글은 Orchestrator가 설정대로 동작했는데 앱 계층이 그 토폴로지 변경을 감당하지 못했다고 쓴다. 몇 초 분량의 커밋이 두 갈래 이력으로 갈라지면 복구는 데이터 복원 작업이 된다.
+
+---
+
+## 결론
+
+- 복제 모드의 차이는 커밋 응답을 돌려주는 시점이다. primary 로그 flush, replica 수신, replica 적용 순으로 갈수록 지연이 늘고 페일오버 유실은 줄어든다.
+- 비동기는 응답 뒤 크래시하면 그 커밋이 사라진다. 반동기는 replica의 로그 flush ACK를 기다려 이를 막는다.
+- MySQL의 `AFTER_SYNC`는 ACK 전에 엔진에 커밋하지 않아 읽힌 값이 사라지는 틈이 없다. `AFTER_COMMIT`은 그 틈이 있다.
+- 반동기는 ACK 타임아웃이 나면 조용히 비동기로 강등된다. 상태 변수로 감시하지 않으면 모른다.
+- 반동기나 PostgreSQL `on`은 replica의 적용을 기다리지 않아 replica 읽기의 이상 현상을 막지 못한다. 쓴 위치(GTID, LSN)를 들고 다니거나 primary에서 읽는다.
+- 동기에 가까울수록 standby 장애가 쓰기 장애가 된다. 쿼럼이나 합의 복제로 완화한다.
+- 자동 페일오버는 분기된 이력과 펜싱 문제를 함께 다뤄야 안전하다.
+
+복제의 일반 원리는 [복제의 기초와 CAP, PACELC](/posts/cs/distributed/replication-cap-pacelc/)로, 과반수 합의로 복제 로그를 안전하게 만드는 방법은 [Raft](/posts/cs/distributed/raft-consensus/)로 이어서 보면 좋다.
+
+---
+
+## 출처
+
+- [GitHub, October 21 post-incident analysis](https://github.blog/news-insights/company-news/oct21-post-incident-analysis/)
+- [PostgreSQL 문서, Write Ahead Log 설정과 synchronous_commit](https://www.postgresql.org/docs/current/runtime-config-wal.html)
+- [PostgreSQL 문서, Log-Shipping Standby Servers](https://www.postgresql.org/docs/current/warm-standby.html)
+- [MySQL 문서, Semisynchronous Replication](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html)
+- [MySQL 문서, Monitoring Semisynchronous Replication](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync-monitoring.html)
+- [MySQL 문서, Replication Source Options and Variables(rpl_semi_sync_source_timeout, wait_point)](https://dev.mysql.com/doc/refman/8.4/en/replication-options-source.html)
+- [MySQL 문서, Functions Used with Global Transaction Identifiers](https://dev.mysql.com/doc/refman/8.4/en/gtid-functions.html)

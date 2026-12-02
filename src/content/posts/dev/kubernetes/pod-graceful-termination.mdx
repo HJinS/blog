@@ -1,0 +1,221 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:17:00.000Z
+title: "Pod graceful termination, 엔드포인트 제거와 SIGTERM은 병렬이다"
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - pod
+  - graceful-shutdown
+  - sigterm
+description: Pod 삭제 때 트래픽을 끊는 경로와 프로세스를 끄는 경로가 서로 기다리지 않고 병렬로 도는 이유와, preStop과 grace period로 502를 막는 방법을 정리한다.
+---
+
+## 개요
+
+롤링 업데이트, 스케일 인, 노드 drain 때마다 Pod는 삭제된다. 배포할 때마다 502나 503이 짧게 터진다면 대개 이 삭제 과정이 원인이다. 쿠버네티스는 컨테이너에게 "곧 종료되니 정리하라"는 SIGTERM을 먼저 보내고, 정해 둔 시간 안에 끝나지 않으면 SIGKILL로 강제 종료한다. 이를 graceful termination(우아한 종료)이라 한다.
+
+핵심은 하나다. 트래픽을 끊는 일과 프로세스를 끄는 일은 서로 다른 컴포넌트가 따로 한다. 둘 사이에는 순서 보장이 없다.
+
+이 글은 Pod를 이루는 기본 개념을 안다고 가정한다. 컴포넌트 전체 그림은 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를, Pod의 상태 변화는 [Pod 라이프사이클](/posts/dev/kubernetes/pod-lifecycle-phase-condition/)을, readiness가 엔드포인트에 미치는 영향은 [probe 글](/posts/dev/kubernetes/probes-startup-liveness-readiness/)을 먼저 보면 좋다. 실습에 쓰는 kind 클러스터 준비 방법도 [전체 지도 글](/posts/dev/kubernetes/kubernetes-architecture-overview/)에 있다.
+
+```mermaid
+flowchart LR
+  D[Pod 삭제 요청] --> A[API 서버가 삭제 의도 기록]
+  A --> K[kubelet 경로: preStop -> SIGTERM -> SIGKILL]
+  A --> E[엔드포인트 경로: EndpointSlice -> kube-proxy, Ingress, LB]
+```
+
+## 1. 삭제는 객체를 지우는 일이 아니라 의도를 기록하는 일이다
+
+Pod를 삭제해도 API 서버는 객체를 바로 지우지 않는다. 대신 `metadata.deletionTimestamp`와 `deletionGracePeriodSeconds`를 기록한다. 이 값은 "이 Pod는 곧 사라져야 한다"는 의도를 나타내는 상태다. 컨트롤러와 kubelet은 이 값을 watch로 보고 각자 자기 일을 시작한다. 이 구조는 [컨트롤러의 reconcile 방식](/posts/dev/kubernetes/controller-informer-workqueue/)과 같다.
+
+기록된 값은 직접 확인할 수 있다. `--wait=false`로 지운 직후 Pod의 필드를 읽으면 된다.
+
+```bash
+kubectl get pod term-demo \
+  -o jsonpath='{.metadata.deletionTimestamp} {.metadata.deletionGracePeriodSeconds}{"\n"}'
+```
+
+출력은 시각과 grace period 초 수(예: `20`)이고, `kubectl get pod`의 STATUS는 `Terminating`으로 보인다. 객체는 아직 존재한다. kubelet이 컨테이너를 모두 정리하고 나서야 API 서버가 객체를 최종 삭제한다. finalizer가 있으면 그것이 제거될 때까지 객체가 남는다([ownerReference와 finalizer](/posts/dev/kubernetes/ownerreference-finalizer-gc/) 참고).
+
+## 2. 두 경로는 병렬로 달린다
+
+삭제 의도가 기록되면 두 경로가 동시에 시작된다.
+
+- kubelet 경로: preStop 훅(컨테이너에 종료 신호를 보내기 직전에 kubelet이 실행하는 동작) 실행, 각 컨테이너의 PID 1에 SIGTERM, grace period 만료까지 대기, 남아 있으면 SIGKILL.
+- 엔드포인트 경로: EndpointSlice(Service 뒤에 있는 Pod IP와 상태를 담는 목록 객체) 컨트롤러가 해당 엔드포인트의 조건을 바꾸고, 이를 watch하는 kube-proxy와 Ingress 컨트롤러, 클라우드 LB가 각자 자기 속도로 백엔드 목록을 갱신한다.
+
+공식 문서도 kubelet이 종료를 시작하는 것과 같은 시점에 컨트롤 플레인이 EndpointSlice에서 Pod를 뺄지 평가한다고 설명한다.
+
+```mermaid
+sequenceDiagram
+  participant U as kubectl
+  participant API as API 서버
+  participant KL as kubelet
+  participant EC as EndpointSlice 컨트롤러
+  participant PX as kube-proxy, Ingress, LB
+  U->>API: DELETE pod
+  API-->>API: deletionTimestamp, grace 기록
+  par kubelet 경로
+    API-->>KL: watch 이벤트
+    KL->>KL: preStop 실행
+    KL->>KL: SIGTERM 전송
+  and 엔드포인트 경로
+    API-->>EC: watch 이벤트
+    EC->>API: 엔드포인트 ready=false, terminating=true
+    API-->>PX: watch 이벤트
+    PX->>PX: 규칙과 백엔드 목록 갱신
+  end
+```
+
+이 두 경로 사이에는 동기화 지점이 없다. kubelet이 EndpointSlice 전파를 기다리려면 kube-proxy, Ingress, 외부 LB 등 모든 소비자의 반영 완료를 알아야 한다. 소비자의 수와 종류가 열려 있어서 이는 사실상 불가능하다. 그래서 플랫폼은 유예 시간만 제공하고, 전파 지연을 흡수하는 책임은 preStop과 앱에 맡긴다.
+
+이 문제는 분산 시스템의 최종적 일관성 문제다. "삭제 요청이 처리됨"과 "모든 곳에서 트래픽이 끊김"은 같은 시점이 아니다.
+
+## 3. 시간 순서로 보면 왜 502가 나는지 보인다
+
+preStop 8초, grace period 20초, 앱이 SIGTERM 후 5초 정리하는 Pod를 실제로 지워 보면 두 경로의 시각 차이가 로그에 나온다. 터미널 하나에서 EndpointSlice 조건을 1초마다 찍으면서, 다른 터미널에서 `kubectl logs -f`로 앱 로그를 따라가고 삭제 시간을 잰다.
+
+```bash
+kubectl get endpointslice -l kubernetes.io/service-name=term-svc \
+  -o jsonpath='{range .items[*].endpoints[*]}ready={.conditions.ready} serving={.conditions.serving} terminating={.conditions.terminating}{end}'
+time kubectl delete pod term-demo
+```
+
+예상 결과는 다음과 같다(시각은 달라지며, 아래는 실습 문서의 예상 출력을 정리한 것이다).
+
+```
+time   endpoint view                               app log
+-----  ------------------------------------------  ---------------------------------
+00:00  ready=true  serving=true terminating=       started
+00:10  (DELETE)
+00:12  ready=false serving=true terminating=true   (preStop sleep ...)
+00:18                                              got SIGTERM (after preStop 8s)
+00:23                                              bye
+00:24  Pod gone, endpoint removed                  delete returns (about 14s)
+```
+
+엔드포인트 조건은 삭제 직후 바뀌고, 앱은 preStop이 끝난 뒤에야 SIGTERM을 받는다. 삭제 시간이 약 14초인 것은 preStop 8초, 앱 정리 5초에 busybox `sh`가 진행 중인 `sleep 1`을 마친 뒤에야 trap을 실행하는 최대 1초가 더해진 결과다. 그런데 엔드포인트 조건이 바뀌었다고 해서 kube-proxy와 LB가 이미 반영한 것은 아니다. 그 사이에도 새 요청이 구 Pod로 들어올 수 있다.
+
+EndpointSlice의 조건 값도 정확히 이해해 두자. 공식 문서 기준으로 `terminating`은 Pod가 삭제 타임스탬프를 받을 때 켜진다. `ready`는 "serving이면서 terminating이 아님"의 축약이라 삭제 직후 false가 된다. `serving`은 Pod의 Ready 조건을 따르므로 readiness 프로브가 계속 성공하면 true로 남을 수 있다. 서비스 프록시는 보통 terminating 엔드포인트를 무시하지만, 사용 가능한 엔드포인트가 모두 terminating이면 serving인 것을 쓸 수도 있다. 롤링 업데이트에서 트래픽이 완전히 끊기지 않게 하려는 장치다.
+
+## 4. 해법의 중심은 preStop과 앱의 drain이다
+
+"SIGTERM을 받는 순간 엔드포인트는 이미 빠져 있다"는 가정은 틀리다. 그래서 실무에서는 두 가지를 같이 한다.
+
+1. preStop에서 몇 초 기다려 엔드포인트 전파가 끝날 시간을 번다. 그 뒤에 SIGTERM이 가게 한다.
+2. 앱은 SIGTERM을 받으면 새 연결을 받지 않고, 진행 중인 요청을 마무리(drain)한 뒤 종료한다.
+
+```yaml
+lifecycle:
+  preStop:
+    sleep:
+      seconds: 10          # 엔드포인트와 LB 전파 시간을 번다
+terminationGracePeriodSeconds: 40   # preStop 10 + 앱 drain 최대 25 + 여유
+```
+
+preStop의 `sleep` 액션은 kubelet이 직접 실행하므로 이미지에 셸이나 `sleep` 바이너리가 없어도 된다. distroless 이미지에서도 쓸 수 있다. 이 액션은 KEP-3960 기준으로 v1.29에 alpha, v1.30에 beta, v1.34에 stable이 되었다. 그 전에는 이미지 안의 `sleep`을 부르는 `exec` 방식만 가능했다.
+
+방법마다 얻는 것과 잃는 것이 다르다.
+
+| 방법 | 얻는 것 | 잃는 것과 주의 |
+|---|---|---|
+| preStop sleep | 앱 코드 변경 없이 전파 지연을 흡수한다 | 시간은 추측값이다. 전파가 더 느리면 오류가 남고, 종료도 그만큼 느려진다 |
+| 앱이 SIGTERM 후 N초 지연 후 drain | 플랫폼과 무관하게 동작한다 | 서비스마다 직접 구현해야 하고 프레임워크마다 다르다 |
+| readiness를 먼저 실패시키기 | LB가 헬스체크로 직접 제외한다. 외부 LB에 유용하다 | 헬스체크 주기 곱하기 임계치만큼 지연된다 |
+| `--force --grace-period=0` 삭제 | 멈춘 객체를 즉시 제거한다 | kubelet 확인 없이 API 객체만 사라진다. 노드에서는 계속 실행 중일 수 있다 |
+
+## 5. grace period 안에서 시간은 하나의 예산이다
+
+`terminationGracePeriodSeconds`(기본 30초)의 카운트다운은 preStop이 실행되기 전에 시작된다. 공식 문서도 훅 시간과 컨테이너 종료 시간이 모두 같은 grace period에서 소모된다고 설명한다. 그러니 `preStop + 앱 종료 시간`이 grace를 넘으면 SIGKILL로 중간에 잘린다.
+
+```
+grace = 30s
+
+good : |--preStop sleep 10--|--SIGTERM, drain 15--|-slack 5-|
+       0                    10                    25       30
+
+bad  : |-----preStop sleep 20-----|--SIGTERM, 10s only--X
+       0                          20                    30 SIGKILL
+                                  (app needs 15s -> cut)
+```
+
+수식으로 쓰면 앱에 남는 시간은 다음과 같다.
+
+$$
+T_{\text{app}} = T_{\text{grace}} - T_{\text{preStop}}
+$$
+
+여기에 $T_{\text{app}}$가 앱이 실제로 필요한 drain 시간보다 커야 한다. 위 예에서는 $30 - 20 = 10$초밖에 없는데 앱은 15초가 필요하므로 잘린다. 해결은 grace를 45초 정도로 늘리거나 preStop을 줄이는 것이다.
+
+공식 문서에는 한 가지 예외도 있다. preStop이 grace period가 끝난 뒤에도 돌고 있으면 kubelet이 한 번에 한해 2초의 짧은 추가 유예를 요청한다. 이 2초를 설계에 기대면 안 된다. 예외일 뿐이다.
+
+## 6. SIGTERM이 안 먹는 경우: PID 1 문제
+
+컨테이너가 항상 정확히 grace period(기본 30초)가 지나서 종료 코드 137로 죽는다면 SIGTERM이 처리되지 않은 것이다. 137은 128 더하기 9로 SIGKILL을, 143은 128 더하기 15로 SIGTERM에 의한 정상 종료를 뜻한다.
+
+원인은 대개 PID 1이다. 리눅스 커널은 PID 네임스페이스의 init 프로세스(컨테이너의 PID 1)에게 SIGTERM 같은 시그널의 기본 동작(종료)을 적용하지 않는다. 핸들러가 없으면 SIGTERM은 무시된다. 다만 바깥 네임스페이스의 런타임이 보내는 SIGKILL은 막을 수 없어서, grace가 끝나면 결국 죽는다. 이 의미론은 [PID 1과 시그널](/posts/cs/os/process-exit-zombie-pid1/) 글에서 자세히 다룬다. 또 셸 형식 `CMD`는 `sh -c`가 PID 1이 되어 시그널을 자식에게 전달하지 않는 경우가 있다.
+
+일부러 재현해 볼 수 있다. `sleep 3600`은 SIGTERM 핸들러가 없는 PID 1이다.
+
+```bash
+kubectl run stubborn --image=busybox:1.36 --restart=Never -- sleep 3600
+kubectl exec stubborn -- sh -c 'grep -E "Name|SigCgt" /proc/1/status'
+```
+
+이 Pod를 `kubectl delete pod stubborn`으로 지우면 grace 전체(`terminationGracePeriodSeconds`를 15초로 두었다면 약 15초, 기본값이면 30초)를 기다린 뒤에야 삭제가 끝난다. 실습 문서의 예상 결과다. `/proc/1/status`의 `SigCgt`(핸들러가 등록된 시그널 비트맵)에는 SIGTERM 비트(`0x4000`)가 없다. `sh`의 `trap`으로 TERM을 잡는 앱이라면 이 비트가 켜진다. 같은 Pod를 `--grace-period=2`로 지우면 2초 만에 SIGKILL이 간다.
+
+해결은 `exec` 형식의 ENTRYPOINT로 앱이 직접 PID 1이 되게 하거나, `tini` 같은 init 프로세스를 앞에 두는 것이다.
+
+```mermaid
+flowchart TD
+  S[SIGTERM 도착] --> H{PID 1에 핸들러가 있나}
+  H -->|없음| W[무시됨, grace 만료까지 대기]
+  W --> K[SIGKILL, exit 137]
+  H -->|있음| D[drain 후 종료]
+  D --> X[exit 0 또는 143]
+```
+
+## 7. 현장 사례: 배포 때마다 502가 터진 이유
+
+Palark의 사례([Graceful shutdown in Kubernetes is not always trivial](https://palark.com/blog/graceful-shutdown-in-kubernetes-is-not-always-trivial/))가 이 구조를 잘 보여 준다. 배포 때 502와 503이 짧게 급증했는데, 원인은 엔드포인트 제거와 SIGTERM이 순차가 아니라 동시에 일어나서 Ingress가 종료 중인 Pod로 계속 라우팅한 것이었다.
+
+여기에 앱의 종료 방식이 겹쳤다. NGINX는 SIGTERM을 받으면 빠른 종료(fast shutdown)를 해서 진행 중인 요청이 끊긴다. PHP-FPM 마스터는 자식 워커를 기다리지 않고 종료하는 문제도 있었다. 수정은 preStop으로 `nginx -s quit`(graceful)을 부르거나 짧게 기다린 뒤 종료하고, PHP-FPM이 워커를 기다리도록 설정하는 것이었다. 그 뒤 부하 테스트에서 5xx가 없었다고 한다.
+
+배포 직후 몇 초만 502가 난다면 이 경쟁을 먼저 의심한다. 다음 순서로 확인하면 좋다.
+
+- Ingress나 LB 접근 로그에서 502가 구 Pod IP로 향했는지 본다.
+- 앱 로그에서 SIGTERM 수신 시각과 진행 중 요청이 끊겼는지 비교한다.
+- 해결은 preStop sleep, 앱의 graceful shutdown, grace 확대 순으로 시도하고, 필요하면 LB의 deregistration delay도 조정한다.
+
+연결 draining은 TCP 연결의 수명 관리 문제이기도 하다. 닫히는 쪽이 어떤 상태를 거치는지는 [TCP 종료와 TIME_WAIT](/posts/cs/network/tcp-close-time-wait/)에서 볼 수 있다.
+
+## 8. 강제 삭제는 왜 위험한가
+
+`kubectl delete pod --force --grace-period=0`은 kubelet의 확인을 기다리지 않고 API 객체를 즉시 지운다. 공식 문서도 강제 삭제가 일부 워크로드에 파괴적일 수 있다고 경고한다. 객체는 사라졌지만 노드에서는 컨테이너가 계속 실행 중일 수 있기 때문이다.
+
+StatefulSet에서는 특히 위험하다. StatefulSet은 같은 ID를 가진 Pod가 클러스터에 많아야 하나만 돌게 하는 "at most one" 보장을 준다. 강제 삭제하면 컨트롤러는 객체가 사라진 것을 보고 같은 이름과 ID의 새 Pod를 만들 수 있고, 이전 Pod가 노드에서 아직 돌고 있으면 이 보장이 깨진다. 공식 문서는 같은 ID의 멤버가 둘 있으면 쿼럼 기반 시스템에서 split brain 같은 데이터 손실로 이어질 수 있다고 경고한다. 멈춘 Pod를 지워야 할 때는 먼저 노드 상태와 컨테이너 실행 여부를 확인한다.
+
+## 결론
+
+Pod 삭제는 두 경로의 경주다. 하나는 kubelet이 preStop, SIGTERM, SIGKILL로 프로세스를 끄는 경로이고, 다른 하나는 EndpointSlice를 거쳐 kube-proxy, Ingress, LB가 트래픽을 끊는 경로다. 둘은 서로를 기다리지 않는다.
+
+정리하면 다음과 같다.
+
+- 전파 지연은 preStop sleep으로 흡수하고, 앱은 SIGTERM에서 drain한다.
+- preStop과 앱 종료 시간은 하나의 grace period 예산을 나눠 쓴다.
+- 항상 grace만큼 걸린 뒤 137로 죽으면 PID 1이 SIGTERM을 처리하지 못하는 것이다.
+- 강제 삭제는 객체만 지울 뿐 프로세스를 멈추지 않는다.
+
+다음 글은 시작과 종료 순서를 다루는 [네이티브 사이드카 컨테이너](/posts/dev/kubernetes/native-sidecar-containers/)다.
+
+## 출처
+
+- [Termination of Pods](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/)
+- [Container Lifecycle Hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/)
+- [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/)
+- [Force Delete StatefulSet Pods](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/)
+- [KEP-3960: Introducing Sleep Action for PreStop Hook](https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/3960-pod-lifecycle-sleep-action)
+- [Palark, Graceful shutdown in Kubernetes is not always trivial](https://palark.com/blog/graceful-shutdown-in-kubernetes-is-not-always-trivial/)

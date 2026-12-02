@@ -1,0 +1,175 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:00:00.000Z
+title: "해시와 MAC: 길이 확장 공격과 HMAC"
+featured: false
+draft: false
+tags:
+  - security
+  - hmac
+  - hash
+  - mac
+description: 해시에 비밀을 붙인 서명이 왜 길이 확장 공격에 뚫리는지, HMAC과 상수 시간 비교와 타임스탬프가 각각 무엇을 막는지 단계별로 이해한다.
+---
+
+## 개요
+
+웹훅 요청에 붙은 서명, AWS 같은 클라우드 API의 요청 서명, JWT의 HS256 서명은 모두 같은 질문에 답한다. "이 메시지를 비밀을 아는 쪽이 보냈고, 중간에 바뀌지 않았는가?" 이 글은 그 답인 **MAC**(Message Authentication Code, 메시지 인증 코드)을 해시와 비교하며 쌓아 올린다.
+
+"해시에 비밀을 붙이면 MAC이 되지 않나?"라는 직관이 왜 틀렸는지가 핵심이다. 길이 확장 공격(length extension attack)으로 그 직관이 깨지는 과정을 보고, 표준 해법인 HMAC과 검증 단계의 두 함정(타이밍, 재전송)까지 다룬다.
+
+이 글은 보안 시리즈의 첫 글이다. 다음 글은 [대칭 암호의 운용 모드와 AEAD](/posts/cs/security/symmetric-cipher-modes-aead/)다. 쿠버네티스에서 같은 문제가 어떻게 나타나는지는 [ServiceAccount 토큰](/posts/dev/kubernetes/serviceaccount-projected-token/)에서 서명 방식을 대비해 볼 수 있다.
+
+```mermaid
+flowchart LR
+  H["해시: 키 없음, 누구나 계산"] --> I["무결성만 보장"]
+  M["MAC: 공유 비밀키 필요"] --> J["무결성 + 출처 인증"]
+  J --> R["재전송은 막지 못함"]
+```
+
+## 1. 해시와 MAC은 무엇이 다른가
+
+해시는 키 없이 누구나 계산하는 지문이다. 파일이 전송 중에 깨졌는지는 알려 주지만, 공격자가 내용을 바꾸고 해시를 다시 계산해 붙이면 구분할 방법이 없다. 그래서 해시만으로는 "누가 만들었는지"를 보장하지 못한다.
+
+MAC은 공유 비밀키로 만든 태그(tag)다. 키를 아는 쪽만 유효한 태그를 만들 수 있으므로, 태그가 맞으면 무결성과 출처를 함께 확인한 셈이다. 아래 표가 두 개념의 차이를 요약한다.
+
+| 구분 | 해시 | MAC |
+|---|---|---|
+| 입력 | 메시지 | 메시지 + 비밀키 |
+| 계산할 수 있는 사람 | 누구나 | 키를 아는 사람만 |
+| 보장 | 무결성(우연한 손상) | 무결성 + 출처 인증 |
+| 대표 사용처 | 파일 체크섬, 중복 판별 | 웹훅 서명, API 요청 서명, JWT HS256 |
+
+여기서 자연스럽게 떠오르는 설계가 `tag = H(secret || m)`이다. 비밀을 메시지 앞에 붙여 해시하면 비밀을 모르는 사람은 태그를 못 만들 것처럼 보인다. 다음 절에서 이 설계가 SHA-2 계열에서 왜 무너지는지 본다.
+
+## 2. 해시 함수의 내부: 출력이 곧 내부 상태다
+
+MD5, SHA-1, SHA-2는 Merkle-Damgård 구조를 쓴다. 블록 하나와 현재 상태를 받아 다음 상태를 만드는 압축 함수(compression function)를 블록 수만큼 반복 적용하는 설계다. 메시지를 고정 크기 블록(SHA-256은 64바이트)으로 쪼개고, 내부 상태(state)를 블록마다 갱신하며 처리한다. 마지막 블록 뒤에는 `0x80`, 0 채움, 메시지 길이가 패딩으로 붙는다. 그리고 최종 출력이 마지막 내부 상태 그대로다.
+
+```
+ IV --> [block 1] --> [block 2] --> [block 3 + padding] --> state = output
+         secret||m     m (cont.)     len(secret||m)           = tag
+```
+
+핵심은 마지막 줄이다. 출력(tag)이 곧 마지막 내부 상태이므로, 태그를 아는 사람은 해시 계산이 멈춘 지점을 알고 있다. 거기서 다시 시작하면 무엇이 일어나는지가 다음 절이다.
+
+## 3. 길이 확장 공격
+
+공격자는 메시지 `m`과 태그 `H(secret || m)`, 그리고 `secret`의 길이(보통 추측 가능)를 안다. 비밀 자체는 모른다. 이때 태그를 초기 상태로 삼아 임의의 `suffix`를 이어서 해시하면 `H(secret || m || pad || suffix)`를 계산할 수 있다. 여기서 `pad`는 원래 계산이 끝날 때 자동으로 붙었던 패딩이다.
+
+```
+ normal   : IV --> [secret||m + pad] --> tag
+                                         |
+                                         v  reuse tag as the starting state
+ attacker :                              tag --> [suffix + pad'] --> tag'
+
+ tag' = H(secret || m || pad || suffix), computed without knowing secret
+```
+
+숫자로 보면 이렇다. SHA-256에서 `secret`이 16바이트, `m`이 20바이트라면 원래 입력은 36바이트다. 여기에 `0x80` 1바이트, 0 채움 19바이트, 비트 길이(288)를 담은 8바이트가 붙어 정확히 64바이트 블록 하나가 된다. 공격자는 이 64바이트 경계 다음부터 `suffix`를 두 번째 블록으로 이어 해시하고, 마지막 패딩의 길이 필드에는 전체 길이 64 + `suffix` 길이를 비트로 바꾼 값을 쓴다. 공격자가 맞혀야 하는 값은 `secret`의 길이뿐이므로, 모르면 길이 후보마다 위조 요청을 하나씩 만들어 보내 보면 된다.
+
+서버 입장에서 `m || pad || suffix`에 대한 유효한 서명이 만들어진 셈이다. 메시지 중간에 패딩 바이트가 끼어들지만, 파서가 이를 무시하거나 관대하게 처리하면 위조가 통한다.
+
+이 공격은 Flickr API에서 실제로 문제가 됐다. Flickr은 공유 비밀 뒤에 정렬한 이름과 값을 이어 붙인 MD5를 서명(`api_sig`)으로 썼다. 공개된 권고문(MOCB-01, 2009-09-28)은 취약점을 둘로 설명한다.
+
+- 이름과 값 사이에 구분자가 없어서 `foo=bar`와 `foob=ar`의 서명이 같다.
+- MD5가 길이 확장 공격에 취약해서, 서명된 요청 하나만 있으면 비밀 없이 파라미터를 덧붙인 요청의 서명도 만들 수 있다.
+
+두 번째 결함이 이 절의 주제고, 첫 번째 결함은 7절에서 다시 만난다.
+
+## 4. HMAC: 두 번 해시해서 상태 노출을 막는다
+
+HMAC은 길이 확장 문제를 구조로 풀었다. 키를 블록 크기로 맞춘 $K'$에 서로 다른 두 상수(ipad, opad)를 XOR해서 두 번 해시한다. RFC 2104는 ipad를 바이트 `0x36`을 블록 크기만큼 반복한 값, opad를 `0x5C`를 반복한 값으로 정의한다.
+
+$$
+\text{HMAC}(K, m) = H\big((K' \oplus \text{opad}) \,\Vert\, H\big((K' \oplus \text{ipad}) \,\Vert\, m\big)\big)
+$$
+
+```mermaid
+flowchart LR
+  K1["K prime XOR ipad"] --> IN["안쪽 해시"]
+  MSG["메시지 m"] --> IN
+  IN --> OUT["바깥 해시"]
+  K2["K prime XOR opad"] --> OUT
+  OUT --> TAG["tag"]
+```
+
+공격자가 얻는 최종 태그는 바깥 해시의 출력이다. 바깥 해시의 입력은 안쪽 결과를 포함한 완결된 메시지이므로, 이 태그에서 이어 붙여 봐야 안쪽 메시지를 늘릴 방법이 없다. 안쪽 해시의 내부 상태는 한 번 더 감싸져서 밖으로 나오지 않는다.
+
+HMAC은 해시 함수를 바꾸지 않고 감싸기만 하므로, 기존 라이브러리의 SHA-256을 그대로 써서 HMAC-SHA-256을 만들 수 있다. 이 안전성은 해시 함수에 일정한 가정을 둔 증명에 기댄다. 증명의 세부 조건은 이 글의 범위 밖이라, 표준 문서(RFC 2104)를 출처로 둔다.
+
+## 5. 방식별 비교
+
+앞의 설계들을 한 표에 놓고 비교한다. "쓰지 말 것"의 근거는 3절, HMAC이 안전한 근거는 4절의 구조다.
+
+| 방식 | 길이 확장 | 비고 |
+|---|---|---|
+| `H(secret \|\| m)` (MD5, SHA-1, SHA-2) | 취약 | 쓰지 말 것 |
+| HMAC-SHA-256 | 해당 없음 | 표준(RFC 2104), 널리 검증됨 |
+| 디지털 서명(RSA, ECDSA, Ed25519) | 해당 없음 | 공개키로 검증, 부인 방지 가능, 키 관리가 복잡 |
+| AEAD(AES-GCM, ChaCha20-Poly1305) | 해당 없음 | 암호화와 인증 일체형, nonce 재사용이 치명적 |
+
+HMAC은 대칭키 방식이라 검증하는 쪽도 같은 키로 서명을 만들 수 있다. 그래서 "내가 보낸 게 아니다"라는 부인을 막지 못한다. 이 성질이 JWT의 HS256과 RS256의 차이로 이어진다. HS256은 검증하는 모든 서비스가 서명도 할 수 있고, RS256은 개인키는 발급자만 가지며 누구나 공개키로 검증한다. 서비스 간 신뢰 경계를 좁히려면 비대칭 서명이 낫지만 키 관리와 성능 비용이 따른다. 검증 시 알고리즘은 토큰이 알려 주는 값이 아니라 서버 설정으로 고정해야 한다. 공개키 방식의 원리는 [공개키 암호, 서명, 키 교환](/posts/cs/security/public-key-signature-key-exchange/)에서 따로 다룬다.
+
+## 6. 검증은 상수 시간으로
+
+서버는 같은 입력으로 태그를 다시 계산해 받은 태그와 비교한다. 이때 일반 문자열 비교 `==`는 첫 불일치 바이트에서 바로 끝난다. 앞 바이트가 많이 맞을수록 비교 시간이 길어지므로, 응답 시간 차이를 통계로 모으면 태그를 앞에서부터 한 바이트씩 추측할 수 있다. 이것이 타이밍 공격(timing attack)이다.
+
+```
+ expected : a3 7f 10 c2 ...
+ guess 1  : 00 ...          -> stops at byte 1  (fast)
+ guess 2  : a3 00 ...       -> stops at byte 2  (slightly slower)
+ guess 3  : a3 7f 00 ...    -> stops at byte 3  (slower still)
+```
+
+상수 시간 비교는 어디서 달라지든 입력과 무관한 시간이 걸리도록 모든 바이트를 끝까지 본다. Python 표준 라이브러리 문서도 다이제스트를 외부에서 받은 값과 비교할 때 타이밍 공격 위험을 줄이려고 `==` 대신 `compare_digest()`를 쓰라고 권한다. 다른 언어에도 비슷한 함수가 있으니 이름을 찾아 쓰면 된다.
+
+## 7. 서명 대상의 모호함과 재전송
+
+HMAC을 써도 설계 실수로 뚫린다. 두 가지가 대표적이다.
+
+첫째, 서명 대상의 경계가 모호한 경우다. Flickr의 `foo=bar`와 `foob=ar` 문제가 그렇다. 필드를 이어 붙여 서명하면 서로 다른 입력이 같은 바이트열이 된다. 구분자를 넣거나 필드 길이를 함께 서명해서, 서로 다른 입력이 같은 서명 대상이 되지 않게 해야 한다.
+
+둘째, 재전송(replay)이다. MAC은 위조를 막을 뿐 "한 번만 사용"을 보장하지 않는다. 유효한 요청을 그대로 다시 보내면 서명도 그대로 유효하다.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  participant A as Attacker
+  C->>S: body, t=1000, sig=HMAC(K, 1000 and body)
+  S-->>C: 서명 OK, 시각 허용 오차 이내, 처리
+  A->>S: 같은 요청을 그대로 재전송
+  S-->>A: t가 너무 오래됨, 또는 nonce 중복, 거부
+```
+
+대책은 서명 대상에 타임스탬프나 nonce를 넣는 것이다. nonce(number used once)는 요청마다 한 번만 쓰는 임의 값이다. 서버는 허용 오차(예: 5분)를 넘긴 요청을 거부하고, 이벤트 ID나 nonce를 저장해 중복을 거부한다. 나아가 처리 자체를 멱등(idempotent, 같은 요청을 여러 번 처리해도 결과가 한 번 처리한 것과 같음)하게 설계하면, 재전송이 통과하더라도 주문이 두 번 처리되는 일을 막을 수 있다.
+
+아래 Python 코드가 세 가지 대책을 한곳에 모은다. 서명 대상에 타임스탬프와 구분자를 넣고, 허용 오차를 검사하고, 상수 시간으로 비교한다.
+
+```python
+import hmac, hashlib, time
+
+def sign(key: bytes, body: bytes, ts: int) -> str:
+    msg = f"{ts}.".encode() + body          # 구분자와 타임스탬프를 서명 대상에 포함
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+def verify(key: bytes, body: bytes, ts: int, sig: str, tol=300) -> bool:
+    if abs(time.time() - ts) > tol:         # 재전송 창을 제한
+        return False
+    return hmac.compare_digest(sign(key, body, ts), sig)  # 상수 시간 비교
+```
+
+## 결론
+
+해시는 누구나 계산하므로 출처를 증명하지 못하고, MAC은 공유 비밀키로 이를 해결한다. 그러나 `H(secret || m)`은 SHA-2 같은 Merkle-Damgård 해시에서 출력이 곧 내부 상태이기 때문에 길이 확장 공격에 뚫린다. HMAC은 두 번 해시하는 구조로 이를 막는 표준 해법이다.
+
+그 위에서 서버는 상수 시간으로 비교하고, 서명 대상의 경계를 모호하지 않게 만들고, 타임스탬프나 nonce로 재전송을 막아야 한다. 암호 알고리즘을 고르는 것과 프로토콜을 설계하는 것은 별개의 일이다.
+
+다음 글은 [대칭 암호의 운용 모드와 AEAD](/posts/cs/security/symmetric-cipher-modes-aead/)다. 암호화와 인증을 하나로 묶는 방식과 nonce 재사용의 위험을 다룬다.
+
+## 출처
+
+- [RFC 2104: HMAC: Keyed-Hashing for Message Authentication](https://www.rfc-editor.org/rfc/rfc2104)
+- [Flickr's API Signature Forgery Vulnerability (Duong, Rizzo, 2009)](https://vnhacker.substack.com/p/flickrs-api-signature-forgery)
+- [Python 공식 문서: hmac](https://docs.python.org/3/library/hmac.html)

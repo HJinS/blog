@@ -1,0 +1,266 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:28:00.000Z
+title: "NAT와 conntrack: 리눅스 연결 추적 테이블의 동작과 고갈"
+featured: false
+draft: false
+tags:
+  - network
+  - linux
+  - netfilter
+  - kubernetes
+description: NAT가 응답 패킷을 되돌리려면 왜 연결 상태를 기억해야 하는지, 리눅스 conntrack 테이블의 구조와 상태, 타임아웃, 테이블이 가득 찰 때의 동작과 대응을 이해한다.
+---
+
+## 개요
+
+[앞 글](/posts/cs/network/tcp-close-time-wait/)에서는 TCP 연결이 닫히는 과정과 TIME_WAIT을 봤다. 그 글의 상태는 양 끝 호스트의 소켓이 가진 상태였다. 이번 글은 패킷이 지나가는 중간 지점, 즉 라우터나 리눅스 노드가 따로 들고 있는 연결 상태를 다룬다.
+
+중간 지점이 연결을 기억해야 하는 대표적인 이유가 NAT다. 주소를 바꿔서 내보낸 패킷의 응답이 돌아오면, 원래 주소로 다시 바꿔 줘야 한다. 리눅스에서 이 기억을 맡는 것이 netfilter의 연결 추적(connection tracking), 줄여서 conntrack이다.
+
+쿠버네티스의 Service, 소스 IP 보존, NetworkPolicy가 모두 이 테이블 위에서 돈다. 그래서 conntrack을 알면 "가끔 새 연결만 실패한다", "DNS가 정확히 5초씩 늦다" 같은 증상을 설명할 수 있다.
+
+## 1. NAT가 하는 일과 상태가 필요한 이유
+
+NAT(Network Address Translation)는 패킷 헤더의 IP 주소나 포트를 바꿔 쓰는 기능이다. 사설 IP를 쓰는 여러 호스트가 공인 IP 하나로 인터넷에 나가거나, 가상 IP로 온 요청을 실제 서버로 보낼 때 쓴다.
+
+바꾸는 쪽에 따라 두 종류로 나뉜다.
+
+- **SNAT**(Source NAT): 출발지 주소를 바꾼다. 내부 호스트가 밖으로 나갈 때 노드의 공인 IP로 바꾸는 경우다.
+- **DNAT**(Destination NAT): 목적지 주소를 바꾼다. 가상 IP나 공인 IP로 들어온 요청을 내부 서버 주소로 바꾸는 경우다.
+- **MASQUERADE**: SNAT의 한 형태로, 나가는 인터페이스의 현재 IP로 바꾼다. iptables 문서는 동적으로 IP를 받는 환경용이고, 고정 IP라면 SNAT를 쓰라고 안내한다.
+
+핵심은 "바꾸는 것은 첫 패킷의 규칙이 정하고, 그 뒤의 패킷과 응답은 기억이 처리한다"는 점이다. iptables 문서도 SNAT와 DNAT 설명에서 이 연결의 이후 패킷이 모두 같은 방식으로 바뀐다고 적는다.
+
+```text
+ Client 10.0.0.5:51000            NAT node            Server 93.184.216.34:443
+        |                     public 203.0.113.7               |
+        |  src=10.0.0.5:51000      |                           |
+        |  dst=93.184.216.34:443   |                           |
+        |------------------------->|  SNAT: rewrite src        |
+        |                          |  src=203.0.113.7:51000    |
+        |                          |-------------------------->|
+        |                          |                           |
+        |                          |  reply                    |
+        |                          |  dst=203.0.113.7:51000    |
+        |                          |<--------------------------|
+        |  reverse NAT: dst back   |                           |
+        |  dst=10.0.0.5:51000      |                           |
+        |<-------------------------|                           |
+```
+
+응답 패킷의 목적지는 `203.0.113.7:51000`이다. 이 정보만으로는 이것이 `10.0.0.5`에게 갈 패킷인지 알 수 없다. 노드는 "51000번으로 나간 것은 10.0.0.5였다"는 사실을 어딘가에 적어 두었어야 한다. 그 메모장이 conntrack 테이블이다.
+
+## 2. conntrack 테이블: 한 연결, 두 방향의 튜플
+
+conntrack은 커널을 지나가는 모든 연결을 하나의 항목(entry)으로 기록한다. 항목은 연결을 식별하는 튜플(tuple)을 두 개 가진다. 튜플은 프로토콜, 출발지 IP와 포트, 목적지 IP와 포트의 묶음(5-튜플)이다.
+
+- **original 튜플**: 연결을 시작한 첫 패킷의 방향 그대로다.
+- **reply 튜플**: 돌아올 응답 패킷이 가질 주소다. NAT가 걸리면 바뀐 주소가 여기에 반영된다.
+
+`conntrack -L`로 테이블을 보면 한 줄에 두 튜플이 나란히 나온다. 아래는 1절 예시를 형식에 맞춰 적은 것이다.
+
+```text
+tcp 6 431999 ESTABLISHED src=10.0.0.5 dst=93.184.216.34 sport=51000 dport=443 src=93.184.216.34 dst=203.0.113.7 sport=443 dport=51000 [ASSURED] use=1
+```
+
+앞쪽 `src=10.0.0.5 ... dport=443`이 original이고, 뒤쪽 `src=93.184.216.34 dst=203.0.113.7 ...`이 reply다. reply의 목적지가 원래 출발지 `10.0.0.5`가 아니라 노드 IP `203.0.113.7`이라는 점이 "SNAT가 걸렸다"는 표시다. iptables의 `--ctstate SNAT`도 정확히 이 차이(원래 출발지와 응답 목적지가 다름)로 판정한다.
+
+```text
+        conntrack hash table (nf_conntrack_buckets)
+
+ bucket[0]   -> ...
+ bucket[17]  -> [entry A / ORIGINAL] -> ...
+ bucket[42]  -> ...
+ bucket[903] -> [entry A / REPLY] -> ...
+
+ entry A
+ +-----------+----------------------------------------------+
+ | ORIGINAL  | tcp 10.0.0.5:51000 -> 93.184.216.34:443      |
+ | REPLY     | tcp 93.184.216.34:443 -> 203.0.113.7:51000   |
+ | state     | ESTABLISHED, ASSURED                         |
+ | timeout   | 431999 s                                     |
+ +-----------+----------------------------------------------+
+```
+
+두 튜플은 각자의 해시값으로 해시 테이블의 다른 버킷에 들어간다. 그래서 응답 패킷이 오면 응답 패킷의 튜플을 그대로 해시해 찾기만 하면 된다. 커널 문서는 이 때문에 항목이 테이블에 두 번 들어가며, 기본 설정으로 가득 찬 테이블의 평균 해시 체인 길이는 1이 아니라 2라고 설명한다.
+
+## 3. 패킷의 상태: NEW, ESTABLISHED, RELATED
+
+conntrack은 항목을 찾은 뒤 지금 패킷이 연결에서 어떤 위치인지 표시를 붙인다. 방화벽 규칙은 이 표시를 보고 판단한다. iptables-extensions 문서가 정의하는 상태는 다음과 같다.
+
+| 상태 | 의미 |
+|---|---|
+| NEW | 새 연결을 시작한 패킷, 또는 아직 양방향 패킷을 보지 못한 연결의 패킷 |
+| ESTABLISHED | 양방향 모두 패킷이 오간 연결에 속한 패킷 |
+| RELATED | 새 연결이지만 기존 연결과 관련된 패킷. FTP 데이터 연결, ICMP 오류 등 |
+| INVALID | 알려진 어떤 연결과도 연결되지 않는 패킷 |
+| UNTRACKED | raw 테이블에서 `-j CT --notrack`으로 추적을 끈 패킷 |
+
+여기서 ESTABLISHED는 TCP 상태 이름과 같지만 뜻이 다르다. TCP의 ESTABLISHED는 3-way handshake 완료를 뜻한다. conntrack의 ESTABLISHED는 "응답 방향 패킷을 한 번이라도 봤다"는 뜻이라 UDP에도 붙는다. 커널 소스의 `resolve_normal_ct`도 응답을 본 적이 있으면(`IPS_SEEN_REPLY`) ESTABLISHED, 기대된 연결이면 RELATED, 아니면 NEW로 표시한다.
+
+```mermaid
+stateDiagram-v2
+    [*] --> NEW: first packet, no entry
+    NEW --> ESTABLISHED: reply direction seen
+    [*] --> RELATED: matches an expectation
+    RELATED --> ESTABLISHED: reply direction seen
+    ESTABLISHED --> [*]: timeout expires
+    NEW --> [*]: timeout expires
+```
+
+이 표시 덕분에 상태 기반 방화벽(stateful firewall)을 아주 짧게 쓸 수 있다. 아래 규칙 하나가 "내가 시작한 연결의 응답은 모두 통과"를 뜻한다.
+
+```bash
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+```
+
+RELATED를 만들려면 conntrack이 "곧 이런 연결이 올 것"을 미리 알아야 한다. `conntrack(8)` 매뉴얼은 이 정보를 expect 테이블에 두며, FTP나 SIP처럼 제어 연결 안에 데이터 연결 주소를 실어 보내는 프로토콜을 위한 conntrack 헬퍼(helper)가 이를 채운다고 설명한다.
+
+새 항목은 바로 테이블에 들어가지 않는다는 점도 알아 둘 만하다. 매뉴얼에 따르면 새 항목은 먼저 unconfirmed 목록에 붙어 패킷과 함께 스택을 지나가고, POSTROUTING 훅(로컬 프로세스로 가는 패킷이라면 INPUT 훅)의 확정(confirm) 지점에 도달해야 본 테이블에 들어간다. 이 지연이 7절에서 볼 DNS 경합의 원인이 된다.
+
+## 4. 타임아웃: 항목은 언제 사라지나
+
+conntrack은 연결이 끝났는지 직접 알기 어렵다. UDP에는 종료 신호가 없고, TCP도 FIN이나 RST가 유실될 수 있다. 그래서 모든 항목은 타이머를 가지며, 패킷이 오지 않은 채 시간이 지나면 지워진다.
+
+타이머 길이는 프로토콜과 상태마다 다르다. 커널 문서의 기본값 중 자주 보는 것을 모으면 다음과 같다.
+
+| sysctl(`net.netfilter.` 생략) | 기본값 | 의미 |
+|---|---|---|
+| `nf_conntrack_tcp_timeout_established` | 432000초(5일) | 연결이 맺어진 TCP |
+| `nf_conntrack_tcp_timeout_syn_sent` | 120초 | SYN만 보낸 TCP |
+| `nf_conntrack_tcp_timeout_time_wait` | 120초 | TIME_WAIT 단계의 TCP |
+| `nf_conntrack_tcp_timeout_close_wait` | 60초 | CLOSE_WAIT 단계의 TCP |
+| `nf_conntrack_udp_timeout` | 30초 | 응답 없는 UDP |
+| `nf_conntrack_udp_timeout_stream` | 120초 | 스트림으로 판정된 UDP |
+| `nf_conntrack_icmp_timeout` | 30초 | ICMP |
+| `nf_conntrack_generic_timeout` | 600초 | 그 밖의 L4 프로토콜 |
+
+눈여겨볼 값은 ESTABLISHED TCP의 5일이다. 상대가 FIN 없이 사라진 연결(서버 재부팅, 중간 장비가 연결을 끊음)은 패킷이 더 오지 않아도 5일 동안 테이블에 남는다. 연결은 이미 죽었는데 항목만 자리를 차지하는 셈이다.
+
+반대로 짧은 연결이 폭주하면 끝난 연결이 TIME_WAIT 타이머 120초 동안 남는다. 초당 1000개의 짧은 연결을 만드는 클라이언트라면 이 단계의 항목만 대략 12만 개가 쌓인다.
+
+$$
+\text{entries}_{\text{TIME\_WAIT}} \approx \text{new connections per second} \times 120\,\text{s}
+$$
+
+쿠버네티스 노드에서는 kube-proxy가 이 중 일부를 자기 기본값으로 바꾼다. kube-proxy 레퍼런스 기준으로 `--conntrack-tcp-timeout-established`의 기본값은 24시간, `--conntrack-tcp-timeout-close-wait`는 1시간이다. 그래서 같은 리눅스라도 쿠버네티스 노드와 일반 서버의 값이 다르다.
+
+## 5. 테이블이 가득 찰 때
+
+테이블에는 상한이 있다. 커널 문서 기준으로 `nf_conntrack_max`는 허용하는 항목 수의 최대값이고, 기본값은 해시 버킷 수 `nf_conntrack_buckets`와 같다. 버킷 수를 지정하지 않으면 메모리 크기로 정한다. 커널 소스(`nf_conntrack_init_start`)의 계산은 다음과 같다.
+
+$$
+\text{buckets} =
+\begin{cases}
+262144 & \text{64-bit, memory} > 4\,\text{GiB} \\
+65536 & \text{memory} > 1\,\text{GiB} \\
+\max\left(1024,\ \dfrac{\text{memory} / 16384}{\text{sizeof(hlist\_head)}}\right) & \text{otherwise}
+\end{cases}
+$$
+
+이렇게 자동으로 정한 경우에만 `nf_conntrack_max`가 버킷 수와 같다. 버킷 수를 모듈 파라미터로 직접 주면 소스는 한도를 그 8배로 잡는다. 자동 계산 기준으로 메모리가 4GiB를 넘는 64비트 서버라면 기본 한도는 262144개, 26만 개 남짓이다. 연결 수가 많은 노드라면 생각보다 금방 닿는다. 현재 사용량과 한도는 다음처럼 본다.
+
+```bash
+cat /proc/sys/net/netfilter/nf_conntrack_count /proc/sys/net/netfilter/nf_conntrack_max
+```
+
+한도에 닿으면 무슨 일이 생기는지는 커널 소스의 `__nf_conntrack_alloc`에 그대로 있다. 새 항목을 만들 때마다 개수를 하나 올려 보고, 한도를 넘으면 먼저 자리를 비우려 한다.
+
+```mermaid
+flowchart TD
+    P[packet arrives] --> L{entry found for tuple?}
+    L -- yes --> E[use existing entry, packet passes]
+    L -- no --> A[allocate new entry, count plus 1]
+    A --> C{count above nf_conntrack_max?}
+    C -- no --> OK[create entry]
+    C -- yes --> D{evict non-ASSURED entries in up to 8 nearby buckets?}
+    D -- yes --> OK
+    D -- no --> X[log table full, dropping packet, drop]
+```
+
+순서를 풀면 다음과 같다.
+
+1. 패킷이 오면 튜플로 테이블을 먼저 찾는다. 기존 연결의 패킷은 이미 항목이 있으므로 새로 할당하지 않는다.
+2. 항목이 없으면 새로 만든다. 이때 개수가 `nf_conntrack_max`를 넘는지 본다.
+3. 넘으면 early drop을 시도한다. 새 패킷의 해시 근처 버킷 최대 8개(`NF_CT_EVICTION_RANGE`)를 훑어, ASSURED 표시가 없는(아직 확실한 연결로 인정되지 않은) 항목을 지운다. 그런 항목이 있는 첫 버킷을 찾으면 그 버킷의 해당 항목을 지우고 멈춘다.
+4. 지울 항목을 못 찾으면 개수를 되돌리고 `nf_conntrack: table full, dropping packet` 로그를 남긴 뒤 그 패킷을 버린다. 초기 네임스페이스가 아니면 로그에 `in netns` 번호가 붙는다.
+
+이 흐름에서 장애의 모양이 나온다. 이미 맺어진 연결은 1단계에서 항목을 찾으므로 영향이 없다. 버려지는 것은 새 연결의 첫 패킷이다. 그래서 "기존 사용자는 멀쩡한데 새 접속만 간헐적으로 타임아웃"이라는 증상이 된다. TCP 클라이언트는 SYN을 재전송하므로 지연으로 보이고, 재시도가 쌓이면 부하가 더 커진다.
+
+통계는 `conntrack -S`로 본다. CPU별로 `drop`, `early_drop`, `insert_failed` 같은 카운터가 나오며, `early_drop`이나 `drop`이 늘고 있다면 테이블 한도를 의심한다.
+
+## 6. 대응: 한도, 타임아웃, 추적 제외
+
+대응은 세 방향이다. 자리를 늘리거나, 항목을 빨리 비우거나, 애초에 추적하지 않는다.
+
+| 방법 | 하는 일 | 대가 |
+|---|---|---|
+| 한도 늘리기 | `nf_conntrack_max`와 `nf_conntrack_buckets`를 올린다 | 항목마다 커널 메모리를 쓴다. 버킷을 같이 늘리지 않으면 체인이 길어져 조회가 느려진다 |
+| 타임아웃 줄이기 | ESTABLISHED, TIME_WAIT 등의 타이머를 줄인다 | 너무 줄이면 조용히 살아 있는 연결의 항목이 지워져 응답이 INVALID로 버려질 수 있다 |
+| 추적 제외 | raw 테이블에서 `-j CT --notrack`(또는 `NOTRACK`) | 그 트래픽은 NAT도, ctstate 기반 방화벽도 쓸 수 없다 |
+
+한도를 늘릴 때는 버킷도 함께 본다. 커널 문서에 따르면 `nf_conntrack_buckets` sysctl은 초기 네트워크 네임스페이스에서만 쓸 수 있다. 컨테이너 안에서는 바꿀 수 없고 노드에서 바꿔야 한다는 뜻이다.
+
+추적 제외는 NAT가 필요 없는 대량 트래픽(예: 노드에 직접 오는 고정 포트의 UDP)에 쓴다. `NOTRACK`과 `CT`는 raw 테이블에서만 쓸 수 있다. raw 테이블은 conntrack보다 먼저 패킷을 보기 때문에, 여기서 표시를 붙이면 항목이 아예 만들어지지 않는다.
+
+```bash
+iptables -t raw -A PREROUTING -p udp --dport 8125 -j CT --notrack
+```
+
+쿠버네티스 노드라면 kube-proxy가 시작할 때 한도를 직접 맞춘다. kube-proxy 레퍼런스 기준으로 `--conntrack-max-per-core`의 기본값은 32768, `--conntrack-min`은 131072이며, 코어당 값으로 계산한 한도가 최소값보다 작으면 최소값을 쓴다.
+
+$$
+\text{nf\_conntrack\_max} = \max(131072,\ 32768 \times \text{CPU cores})
+$$
+
+8코어 노드라면 `32768 * 8 = 262144`로 최소값보다 크므로 262144가 된다. 직접 sysctl을 바꿨는데 kube-proxy 재시작 후 값이 되돌아간다면 이 설정을 의심한다.
+
+## 7. 쿠버네티스에서 만나는 conntrack
+
+쿠버네티스 네트워킹 글 여러 편이 이 테이블을 전제로 한다.
+
+**Service의 ClusterIP.** [Service와 kube-proxy 글](/posts/dev/kubernetes/service-virtual-ip-kube-proxy/)에서 보듯 ClusterIP는 어떤 인터페이스에도 붙어 있지 않다. 출발 노드의 netfilter가 첫 패킷을 DNAT로 Pod IP로 바꾸고, conntrack이 그 매핑을 기억해 응답의 출발지를 ClusterIP로 되돌린다. 클라이언트는 자신이 ClusterIP와 대화한다고 믿는다.
+
+```mermaid
+sequenceDiagram
+    participant C as Client Pod
+    participant N as Node netfilter
+    participant S as Server Pod
+    C->>N: dst 10.96.0.10:80 ClusterIP
+    N->>N: NEW, pick endpoint, DNAT, record entry
+    N->>S: dst 10.244.2.7:8080
+    S->>N: reply src 10.244.2.7:8080
+    N->>N: match REPLY tuple, reverse NAT
+    N->>C: reply src 10.96.0.10:80
+```
+
+**소스 IP 소실.** [externalTrafficPolicy 글](/posts/dev/kubernetes/external-traffic-policy-source-ip/)의 `Cluster` 정책에서는 요청을 받은 노드가 다른 노드의 Pod로 넘기면서 SNAT를 건다. 응답이 같은 노드를 거쳐 돌아와야 역변환이 되기 때문이다. 그 대가로 Pod는 클라이언트의 원래 IP 대신 노드 IP를 본다.
+
+**DNS 5초 지연.** [클러스터 DNS 글](/posts/dev/kubernetes/cluster-dns-ndots-coredns/)의 증상이다. glibc 리졸버가 같은 소켓으로 A와 AAAA 질의를 거의 동시에 보내면, 두 UDP 패킷이 같은 튜플로 각자 unconfirmed 항목을 만든다. 확정 지점에서 늦게 온 쪽이 충돌하고, 커널이 이를 해결하지 못하면 `insert_failed` 카운터를 올리고 패킷을 버린다. 리졸버는 기본 타임아웃 5초 뒤에야 재전송한다.
+
+커널 소스에는 이런 충돌을 처리하는 경로(clash resolution)가 있다. 그래서 커널 버전에 따라 증상의 빈도가 다르다. Kubernetes 이슈 #62628의 논의 기준으로 우회책은 `single-request-reopen` 옵션, TCP DNS, NodeLocal DNSCache 등이다.
+
+**NetworkPolicy.** 쿠버네티스 문서는 [NetworkPolicy](/posts/dev/kubernetes/networkpolicy-enforcement/)가 허용한 연결의 응답 트래픽은 암묵적으로 허용된다고 정한다. 그래서 ingress만 허용해도 그 연결의 응답은 egress를 따로 열지 않아도 나간다. 이 동작은 정책 엔진이 연결 상태를 기억해야 가능하며, 3절의 ESTABLISHED 규칙과 같은 상태 기반 방화벽의 성질이다.
+
+## 결론
+
+NAT는 첫 패킷의 주소를 바꾸는 일보다 그 뒤를 기억하는 일이 더 중요하다. 리눅스는 이 기억을 conntrack 테이블에 두며, 한 연결을 original과 reply 두 튜플로 등록해 응답을 바로 찾는다.
+
+이 테이블은 크기에 상한이 있는 해시 테이블이다. 상한에 닿으면 기존 연결은 그대로 두고 새 연결의 첫 패킷부터 버린다. 타임아웃이 긴 ESTABLISHED 항목과 짧은 연결의 TIME_WAIT 항목이 자리를 차지하는 주범이다. 대응은 한도와 버킷을 함께 늘리기, 타임아웃 조정, 추적이 필요 없는 트래픽의 NOTRACK이다.
+
+쿠버네티스의 ClusterIP, 소스 IP 소실, DNS 5초 지연, NetworkPolicy는 모두 이 테이블의 성질에서 나온다. 노드에서 원인 모를 연결 실패가 보이면 `nf_conntrack_count`와 `conntrack -S`부터 확인한다.
+
+[다음 글](/posts/cs/network/http2-vs-http3-quic/)에서는 연결 하나 위에 여러 요청을 싣는 HTTP/2와, TCP 대신 UDP 위에서 연결을 다시 설계한 HTTP/3(QUIC)를 본다.
+
+## 출처
+
+- [Linux kernel documentation: Netfilter Conntrack Sysfs variables](https://docs.kernel.org/networking/nf_conntrack-sysctl.html)
+- [iptables-extensions(8) man page](https://man7.org/linux/man-pages/man8/iptables-extensions.8.html)
+- [conntrack(8) man page](https://manpages.debian.org/bookworm/conntrack/conntrack.8.en.html)
+- [Linux source: net/netfilter/nf_conntrack_core.c](https://github.com/torvalds/linux/blob/master/net/netfilter/nf_conntrack_core.c)
+- [Kubernetes: kube-proxy command line reference](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-proxy/)
+- [Kubernetes: Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/)
+- [Kubernetes: Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+- [kubernetes/kubernetes #62628](https://github.com/kubernetes/kubernetes/issues/62628)
+- [Red Hat: nf_conntrack table full, dropping packet](https://access.redhat.com/solutions/94803)

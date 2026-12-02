@@ -1,0 +1,209 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:33:00.000Z
+title: "외부 트래픽과 externalTrafficPolicy, 소스 IP가 사라지는 이유"
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - kube-proxy
+  - networking
+  - snat
+description: NodePort와 LoadBalancer로 들어온 외부 트래픽이 Cluster 정책에서는 SNAT으로 소스 IP를 잃고 Local 정책에서는 헬스체크에 기대어 IP를 지키는 과정을 정리한다.
+---
+
+## 개요
+
+Pod의 접근 로그에 찍힌 클라이언트 IP가 전부 노드 IP 서너 개뿐인 경우가 있다. IP 허용 목록도, 레이트 리밋도 노드 IP 기준으로 동작해 버린다. 원인은 Service의 `externalTrafficPolicy` 기본값(`Cluster`)이다. 이 값을 `Local`로 바꾸면 소스 IP가 보존되지만, 이번에는 로컬 Pod가 없는 노드가 패킷을 버리고, 롤링 업데이트 중에는 트래픽이 끊길 수 있다.
+
+이 글은 외부 트래픽이 노드의 kube-proxy 규칙을 지나 Pod에 닿는 경로를 따라가며, 두 정책이 각각 무엇을 얻고 무엇을 내주는지 정리한다.
+
+Service 가상 IP가 DNAT으로 동작하는 방식은 [Service 가상 IP와 kube-proxy](/posts/dev/kubernetes/service-virtual-ip-kube-proxy/)에서 다뤘고, 직전 글 [클러스터 DNS](/posts/dev/kubernetes/cluster-dns-ndots-coredns/)와 함께 읽으면 네트워킹 흐름이 이어진다. NAT와 conntrack 자체가 낯설다면 [NAT와 conntrack](/posts/cs/network/nat-conntrack/)을 먼저 보면 좋다. 실습에 쓰는 kind 클러스터 준비는 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)에 있다.
+
+## 1. 외부 트래픽은 노드로 들어온다
+
+NodePort Service는 모든 노드의 같은 포트(기본 30000-32767)에서 요청을 받는다. LoadBalancer Service는 그 위에 외부 로드 밸런서를 하나 더 얹은 것이다. 클라우드의 service controller가 LB를 만들고 대상 노드와 헬스체크를 설정한다. 결국 LB는 어느 노드의 NodePort로 패킷을 넘긴다.
+
+문제는 그 노드에 Pod가 있다는 보장이 없다는 점이다. 받은 노드가 패킷을 어떻게 처리할지 정하는 필드가 `externalTrafficPolicy`다.
+
+```mermaid
+flowchart LR
+    C[외부 클라이언트] --> LB[외부 LB]
+    LB --> N1[node1 NodePort]
+    LB --> N2[node2 NodePort]
+    N1 --> P[Pod on node1]
+    N2 -. Cluster 정책은 다른 노드로 전달 .-> P
+    N2 -. Local 정책은 로컬 Pod 없으면 DROP .-> X[DROP]
+```
+
+| 정책 | 어디로 보내나 | 소스 IP | 대가 |
+|---|---|---|---|
+| Cluster(기본) | 모든 Ready 엔드포인트 | 노드 IP로 바뀜 | IP 기반 정책 불가, 노드 간 추가 hop |
+| Local | 들어온 노드의 엔드포인트만 | 보존(패킷 전달형 LB일 때) | 헬스체크 의존, 부하 불균형 |
+
+비유를 하나 들면, Cluster는 어느 지점 창구에 가도 본사 직원이 대신 처리해 주는 방식이다. 담당자는 "지점에서 왔다"고만 안다. Local은 그 지점에 담당자가 있을 때만 접수한다.
+
+## 2. Cluster 정책: 응답 경로를 맞추려고 SNAT한다
+
+노드가 둘이고, web Pod(10.244.1.5)는 node1에만 있다고 하자. 클라이언트 203.0.113.7의 요청이 LB를 거쳐 Pod가 없는 node2로 들어왔다. node2가 목적지만 Pod IP로 바꾸는 DNAT만 하고 넘기면 무슨 일이 생길까?
+
+```text
+Without SNAT (broken)                  With SNAT (Cluster policy)
+
+client --> node2 --DNAT--> Pod         client --> node2 --DNAT+SNAT--> Pod
+  ^                          |           ^                              |
+  |                          |           +---- node2 (conntrack) <------+
+  +---- reply goes directly -+
+        from Pod IP (node1)
+        client never sent to it          reply returns via node2,
+        -> connection fails              conntrack restores addresses
+```
+
+Pod의 응답은 출발지(클라이언트)로 node1에서 바로 나간다. 클라이언트는 node2에 보냈는데 Pod IP에서 답이 오니 연결이 성립하지 않는다. 그래서 node2는 출발지도 자기 IP로 바꾼다(SNAT, masquerade). 응답이 node2로 돌아오면 커널의 conntrack이 연결별로 기억해 둔 변환을 되돌려 클라이언트에게 전달한다. 그 대가로 Pod는 진짜 클라이언트 IP 대신 node2의 IP를 본다.
+
+이 SNAT은 Pod가 있는 노드로 직접 들어와도 일어난다. kube-proxy가 규칙을 만들 때는 KUBE-SVC가 어느 엔드포인트를 뽑을지 알 수 없어서, 외부 진입 트래픽에는 일단 SNAT 표시를 붙여 두기 때문이다. 아래처럼 외부 컨테이너에서 두 노드를 각각 호출하면, 어느 쪽도 클라이언트 자신의 IP를 보여 주지 않는다(`/clientip`은 agnhost가 보이는 출발지를 돌려주는 엔드포인트다).
+
+```bash
+# kind 네트워크에 "외부" 클라이언트 컨테이너를 두고 두 워커 노드의 NodePort를 호출한다
+docker run -d --name ext --network kind curlimages/curl:8.10.1 sleep 86400
+for ip in $W1 $W2; do docker exec ext curl -s --max-time 2 http://$ip:30080/clientip; echo; done
+# 출력은 노드 쪽 주소(예: 10.244.1.1:43122, 172.18.0.4:51874)이고 외부 컨테이너 IP는 없다
+```
+
+## 3. kube-proxy 규칙에서 두 정책이 갈라지는 곳
+
+iptables 모드 기준으로 외부 진입 트래픽은 nat 테이블의 `KUBE-NODEPORTS`가 잡아 `KUBE-EXT-해시` 체인으로 보낸다. 이 체인이 정책별 분기점이다. 체인 이름과 규칙 문구는 kube-proxy 버전과 설정에 따라 조금씩 다를 수 있다.
+
+```mermaid
+flowchart TD
+    A[nat PREROUTING] --> B[KUBE-SERVICES]
+    B --> C[KUBE-NODEPORTS dport 30080]
+    C --> D[KUBE-EXT 정책별 분기]
+    D -->|Cluster| E[KUBE-MARK-MASQ 표시만]
+    E --> F[KUBE-SVC 모든 Ready 엔드포인트]
+    D -->|Local, Pod 출발| F
+    D -->|Local, 노드 자신 출발| G[MARK-MASQ 후 KUBE-SVC]
+    D -->|Local, 외부 출발| H[KUBE-SVL 로컬 엔드포인트만]
+    F --> I[KUBE-SEP DNAT 후 Pod IP]
+    H --> I
+    I --> J[nat POSTROUTING 표시된 패킷만 MASQUERADE]
+```
+
+핵심은 두 가지다.
+
+- Cluster의 `KUBE-EXT`는 첫 규칙이 조건 없이 `KUBE-MARK-MASQ`로 간다. 이 단계에서는 패킷에 표시 비트만 붙이고, 실제 변환은 라우팅이 정해진 뒤 `POSTROUTING`의 `KUBE-POSTROUTING`이 표시된 패킷만 MASQUERADE해서 일어난다.
+- Local은 표시를 붙이는 무조건 규칙이 사라지고, 외부 출발 트래픽이 `KUBE-SVL`(이 노드의 엔드포인트만 모은 체인)로 간다. 표시가 없으니 출발지가 그대로 남는다.
+
+노드 안에서 규칙을 직접 읽어 볼 수 있다. Local로 바꾸고 나면 Pod가 없는 노드에는 `KUBE-SVL` 대신 filter 테이블의 DROP 규칙이 생긴다.
+
+```bash
+kubectl -n lab patch svc echo -p '{"spec":{"externalTrafficPolicy":"Local"}}'
+docker exec lab-worker2 iptables-save -t filter | grep 'lab/echo'
+# -A KUBE-EXTERNAL-SERVICES -m comment --comment "lab/echo has no local endpoints" ... -j DROP
+```
+
+같은 EndpointSlice를 보면서도 노드마다 규칙이 다른 이유는, 각 EndpointSlice 엔드포인트에 Pod가 있는 `nodeName`이 적혀 있어서 kube-proxy가 "내 노드의 엔드포인트"를 스스로 가려내기 때문이다. kube-proxy끼리 대화하지 않는다. Pod가 없는 노드로 외부 클라이언트가 접속하면 타임아웃이 난다.
+
+## 4. Local 정책의 짝: healthCheckNodePort
+
+Local에서는 "이 노드가 트래픽을 받을 수 있는가"가 노드의 건강만으로 정해지지 않는다. 그 Service의 로컬 Ready 엔드포인트가 있어야 한다. LB가 Service별로 이 정보를 알아야 노드를 고를 수 있으므로, Service에 `healthCheckNodePort`가 하나 더 할당된다. `type: LoadBalancer`이면서 `externalTrafficPolicy: Local`일 때 kube-apiserver가 할당하고, `Cluster`로 되돌리면 회수된다. 값을 직접 지정하지 않으면 NodePort 범위(`--service-node-port-range`)에서 자동으로 하나가 정해진다.
+
+kube-proxy는 이 포트에서 HTTP를 받아, 이 노드의 Ready 로컬 엔드포인트가 1개 이상이면 200, 없으면 503을 돌려준다. 규칙(커널)과 헬스체크(사용자 공간)가 같은 EndpointSlice에서 나오므로 둘이 어긋나지 않는다.
+
+```mermaid
+sequenceDiagram
+    participant LB as 외부 LB
+    participant N1 as node1 kube-proxy
+    participant N2 as node2 kube-proxy
+    LB->>N1: GET healthCheckNodePort/healthz
+    N1-->>LB: 200 (localEndpoints 1)
+    LB->>N2: GET healthCheckNodePort/healthz
+    N2-->>LB: 503 (localEndpoints 0)
+    Note over LB: node2를 대상에서 제외
+    LB->>N1: 이후 트래픽은 node1로만
+```
+
+```bash
+# Local로 바꾸면 healthCheckNodePort가 생기고, 노드마다 응답이 다르다
+docker exec ext curl -s -w ' HTTP %{http_code}' http://$W2:$HC/healthz
+# {"service":{...},"localEndpoints":0,"serviceProxyHealthy":true} HTTP 503
+```
+
+반면 Cluster 정책에서는 어느 노드든 다른 노드로 넘겨 줄 수 있으니, LB는 kube-proxy 자체의 건강만 보면 충분하다. 이 값은 노드마다 `:10256/healthz`에서 확인한다.
+
+이 헬스체크는 일종의 장애 감지기다. LB는 주기와 실패 임계치(예: 10초 간격 3회)만큼 지나야 노드를 뺀다. 그 사이의 감지 지연이 6절의 문제를 만든다. 감지 지연과 오탐의 트레이드오프는 [장애 감지기](/posts/cs/distributed/failure-detectors/)에서 다룬다.
+
+## 5. 예외: 클러스터 안 Pod는 Local을 무시한다
+
+Local 정책이라도 Pod에서 NodePort나 LB IP로 보낸 트래픽은 잘 도착한다. iptables 모드 기준으로 `KUBE-EXT` 체인에 세 갈래가 있기 때문이다.
+
+| 출발지 | 처리 | 이유 |
+|---|---|---|
+| 이 노드의 Pod | 정책을 무시하고 KUBE-SVC(클러스터 전체) | 자기 클러스터의 LB 주소로 접속하는 흔한 패턴이 노드에 따라 무작위로 끊기지 않게 한다 |
+| 노드 자신 | SNAT 표시 후 KUBE-SVC | 노드가 자기 NodePort를 호출하는 경우 |
+| 그 외 외부 | KUBE-SVL(로컬만) | 소스 IP를 보존해야 하는 진짜 외부 트래픽 |
+
+따라서 Local 정책을 테스트할 때는 반드시 클러스터 밖에서 호출해야 한다. 클러스터 안 Pod에서 호출하면 로컬 엔드포인트가 없는 노드에서도 성공하고, 보이는 출발지는 호출한 Pod의 IP다.
+
+또 하나의 흔한 오해는 "Local이면 항상 진짜 클라이언트 IP가 보인다"는 믿음이다. 이는 LB가 패킷을 그대로 넘기는 경우에만 맞다. 연결을 끊고 새로 여는 프록시형 L7 LB는 LB 자신의 IP를 보이므로, `X-Forwarded-For` 헤더나 PROXY protocol이 필요하다. 두 방식의 차이는 [L4 vs L7 로드 밸런싱](/posts/cs/network/l4-vs-l7-load-balancing/)에서 이어진다.
+
+## 6. 롤링 업데이트 중 끊김과 terminating 폴백
+
+Local 정책에서 가장 아픈 시나리오는 롤링 업데이트다. 어떤 노드의 로컬 Pod가 종료를 시작하면 엔드포인트가 `ready=false, terminating=true`가 되고, readiness probe를 아직 통과하는 동안에는 `serving=true`로 남는다. kube-proxy는 원래 Ready 엔드포인트만 쓰므로, 노드의 로컬 엔드포인트가 모두 종료 중이면 "로컬 0개"가 된다. 그러면 LB가 헬스체크로 이 노드를 빼기 전까지 도착한 패킷이 DROP되어 타임아웃이 났다.
+
+이를 막는 것이 terminating 엔드포인트 폴백이다. 쿠버네티스 공식 문서에 따르면 `ProxyTerminatingEndpoints`는 v1.28부터 Stable이다. 정책이 Local이고 로컬 엔드포인트가 전부 종료 중이면, kube-proxy는 serving 상태인 종료 중 엔드포인트로 계속 트래픽을 보낸다. 반대로 종료 중이 아닌 엔드포인트가 하나라도 있으면 그쪽을 우선한다. 헬스체크는 Ready 기준이라 이 시점부터 503이 되고, 그동안 종료 중인 Pod가 새 연결을 받아 준다.
+
+```text
+time ----------------------------------------------------------------->
+
+Pod state      Ready .......| Terminating (preStop running) |  gone
+EndpointSlice  ready=true   | ready=false serving=true      | removed
+health check   200          | 503  (LB still sending...)    | 503
+traffic        normal       | terminating Pod still serves  | DROP rule
+                            |<------ LB detection gap ----->|
+                                    LB marks node down here ^
+```
+
+폴백이 생기기 전에는 이 빈 구간이 그대로 끊김이었다. 폴백이 있어도 LB가 노드를 실제로 빼는 시점은 헬스체크 주기와 임계치에 달려 있다. 종료 중 구간(preStop과 grace period)이 그 감지 시간보다 짧으면 마지막 DROP 구간을 사용자가 맞는다. 이 타이밍은 [Pod graceful termination](/posts/dev/kubernetes/pod-graceful-termination/)에서 본 "엔드포인트 제거와 SIGTERM은 병렬"이라는 구조와 같다. 또 앱의 readiness가 종료 시작과 동시에 실패하면 `serving=false`가 되어 폴백 대상이 되지 못하고, 곧바로 DROP으로 바뀐다.
+
+```bash
+# 롤링 업데이트 중 엔드포인트 상태 변화를 본다
+kubectl -n lab get endpointslice -l kubernetes.io/service-name=echo -w \
+  -o jsonpath='{range .endpoints[*]}{.targetRef.name}{" ready="}{.conditions.ready}{" serving="}{.conditions.serving}{" terminating="}{.conditions.terminating}{"\n"}{end}'
+```
+
+## 7. 부하 불균형과 선택 기준
+
+Local의 또 다른 대가는 부하 분산이다. LB는 Pod가 아니라 노드를 균등하게 나눈다. 노드가 $M$개이고 노드 $n$에 Pod가 $p_n$개 있을 때, 각 Pod가 받는 비율은 다음과 같다.
+
+$$
+\text{Pod당 부하} = \frac{1}{M \cdot p_n}
+$$
+
+노드 2개에 Pod가 1개와 4개로 갈려 있다면 각 Pod의 부하는 $1/2$과 $1/8$로, 4배 차이가 난다. 가중치 없는 분산이 불균형을 낳는 전형적인 모양이다. 완화하려면 topology spread constraints로 노드마다 Pod 수를 맞추거나, DaemonSet으로 노드당 1개를 두거나, 클라우드가 지원하면 노드 대신 Pod IP를 직접 대상으로 삼는 LB 모드를 쓴다.
+
+| 선택지 | 소스 IP | 분산 | 대가 |
+|---|---|---|---|
+| Cluster | 노드 IP로 바뀜 | Pod 수 기준 균등 | IP 기반 정책 불가, 노드 간 hop |
+| Local | 보존 | 노드 기준 균등 | 헬스체크 의존, 롤링 중 민감, 쏠림 |
+| Cluster + `X-Forwarded-For` 또는 PROXY protocol | 헤더로 전달 | Pod 수 기준 | 앱이 헤더를 신뢰하고 파싱해야 하며 위조에 주의 |
+| `internalTrafficPolicy: Local` | 클러스터 내부 트래픽, NAT 없음 | 같은 노드만 | 로컬 엔드포인트가 없으면 DROP |
+
+소스 IP가 정말 필요한지가 첫 질문이다. 꼭 필요한 것이 아니라면 Cluster를 쓰고 헤더로 IP를 넘기는 쪽이 운영 부담이 가장 작다.
+
+## 결론
+
+- Cluster는 어느 노드로 들어와도 받아 주는 대신, 응답 경로를 맞추려고 SNAT해서 Pod가 클라이언트 IP를 잃는다.
+- Local은 SNAT 없이 소스 IP를 지키는 대신, 로컬 Pod가 없는 노드가 패킷을 버리므로 LB가 `healthCheckNodePort`로 노드를 걸러내야 한다.
+- 규칙과 헬스체크는 같은 EndpointSlice에서 나오지만, 감지 지연은 LB의 주기와 임계치에 달려 있다. 롤링 업데이트 중 끊김을 막으려면 종료 중 구간이 그 감지 시간보다 길어야 한다.
+- 클러스터 안 Pod의 트래픽은 Local이어도 예외 처리되므로, Local 정책 검증은 클러스터 밖에서 한다.
+
+다음 글에서는 Pod 사이 트래픽을 막는 [NetworkPolicy](/posts/dev/kubernetes/networkpolicy-enforcement/)를 다룬다.
+
+## 출처
+
+- [Kubernetes: Virtual IPs and Service Proxies, Traffic policies](https://kubernetes.io/docs/reference/networking/virtual-ips/)
+- [Kubernetes: Using Source IP](https://kubernetes.io/docs/tutorials/services/source-ip/)
+- [Kubernetes: Create an External Load Balancer](https://kubernetes.io/docs/tasks/access-application-cluster/create-external-load-balancer/)
+- [Kubernetes Blog: Advancements in Kubernetes Traffic Engineering (2022-12-30)](https://kubernetes.io/blog/2022/12/30/advancements-in-kubernetes-traffic-engineering/)
+- [KEP-1669: Proxy Terminating Endpoints](https://github.com/kubernetes/enhancements/blob/master/keps/sig-network/1669-proxy-terminating-endpoints/README.md)

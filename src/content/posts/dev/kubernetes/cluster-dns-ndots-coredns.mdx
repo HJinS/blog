@@ -1,0 +1,222 @@
+---
+author: 허진수
+pubDatetime: 2026-11-29T12:31:00.000Z
+title: "클러스터 DNS, ndots:5와 CoreDNS가 만드는 쿼리 증폭"
+featured: false
+draft: false
+tags:
+  - kubernetes
+  - dns
+  - coredns
+  - networking
+description: Pod의 resolv.conf가 만들어지는 과정부터 ndots:5의 검색 도메인 증폭, CoreDNS 처리 경로, 5초 지연과 DNS 장애의 연쇄까지 한 흐름으로 따라간다.
+---
+
+## 개요
+
+Pod는 Service를 IP가 아니라 이름으로 찾는다. 그 이름을 풀어 주는 것이 클러스터 DNS(보통 CoreDNS)다. 이름 해석은 거의 모든 호출의 첫 단계라서, 여기서 생긴 지연과 장애는 애플리케이션에서 "원인 불명의 타임아웃"으로 보인다.
+
+이 글은 한 가지 질문을 따라간다. `mysvc`만 써도 Service가 찾아지는 편의는 어디서 오고, 그 대가로 무엇이 늘어나는가. 순서는 resolv.conf 생성, ndots 규칙, CoreDNS 서버 측 처리, UDP와 conntrack 경합, 완화책, 장애 전파다.
+
+선행 글은 두 편이다. 컴포넌트 이름이 낯설면 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를, 이름이 ClusterIP로 바뀐 뒤의 경로는 [Service 가상 IP와 kube-proxy](/posts/dev/kubernetes/service-virtual-ip-kube-proxy/)를 먼저 본다.
+
+DNS 자체의 일반 원리는 [DNS 해석과 TTL](/posts/cs/network/dns-resolution-ttl/)에 있고, 이 글은 그 위에 쿠버네티스가 얹은 설정만 다룬다. kind 클러스터 준비는 [A1](/posts/dev/kubernetes/kubernetes-architecture-overview/)에 있으므로 여기서는 다시 설명하지 않는다.
+
+## 1. resolv.conf는 kubelet이 만든다
+
+Pod 안의 `/etc/resolv.conf`는 이미지에 들어 있던 파일이 아니다. kubelet이 Pod를 만들 때 `dnsPolicy`에 따라 생성해 넣는다. 짧은 이름으로 Service를 찾는 기능은 전부 이 파일 한 장에서 시작한다.
+
+```mermaid
+flowchart LR
+  P[Pod spec의 dnsPolicy] --> K[kubelet이 resolv.conf 생성]
+  K --> CF[ClusterFirst: nameserver는 kube-dns ClusterIP]
+  K --> DF[Default: 노드의 resolv.conf 상속]
+  K --> NO[None: dnsConfig로 전부 직접 지정]
+  CF --> F[Pod 컨테이너의 /etc/resolv.conf]
+  DF --> F
+  NO --> F
+```
+
+`dnsPolicy`를 지정하지 않으면 `ClusterFirst`가 쓰인다. 이 정책에서는 클러스터 도메인에 맞지 않는 질의(`www.kubernetes.io` 같은 이름)를 DNS 서버가 상위 서버로 전달한다. 정책별 차이는 아래와 같다.
+
+| dnsPolicy | nameserver | 용도 |
+|---|---|---|
+| ClusterFirst | 클러스터 DNS(kube-dns Service의 ClusterIP) | 기본값 |
+| Default | 노드의 설정을 상속 | 클러스터 이름이 필요 없는 Pod |
+| ClusterFirstWithHostNet | 클러스터 DNS | `hostNetwork: true` Pod가 클러스터 이름을 쓸 때 |
+| None | `dnsConfig`에 적은 값만 | 전부 직접 제어 |
+
+`hostNetwork` Pod에 `ClusterFirst`를 쓰면 `Default`처럼 동작한다는 점은 자주 놓친다. 공식 문서가 명시한 동작이다.
+
+`ClusterFirst`로 만들어진 파일은 대략 이렇게 생겼다. kind 클러스터에서 `lab-dns` 네임스페이스의 Pod를 열어 보면 확인된다. nameserver 주소는 환경마다 다르다.
+
+```bash
+kubectl -n lab-dns exec net -- cat /etc/resolv.conf
+```
+
+```text
+search lab-dns.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+```
+
+세 줄이 각각 역할을 가진다. `nameserver`는 CoreDNS 앞의 Service ClusterIP, `search`는 짧은 이름 뒤에 붙여 볼 접미사 목록, `options ndots:5`는 그 접미사를 먼저 시도할지 정하는 기준이다. 노드에 search 도메인이 있으면 목록 뒤에 덧붙는다.
+
+Pod별로 값을 바꾸고 싶으면 `dnsConfig`의 `options`로 ndots 같은 값을 덮어쓴다.
+
+## 2. ndots:5가 쿼리를 늘리는 방식
+
+짧은 이름이 풀리는 이유는 resolver의 검색 목록 알고리즘이다. 규칙은 하나다. 이름에 포함된 점의 개수가 `ndots`보다 적으면 search 목록을 먼저 하나씩 붙여 시도하고, 전부 실패하면 마지막에 이름 그대로 시도한다. 점이 `ndots`개 이상이거나 이름이 점으로 끝나면 바로 이름 그대로 질의한다. 여기서 NXDOMAIN은 "그런 이름은 없다"는 DNS 응답 코드(Non-Existent Domain)다.
+
+```mermaid
+flowchart TD
+  N[이름 입력] --> E{끝에 점이 있는가}
+  E -->|예| ABS[이름 그대로 질의]
+  E -->|아니오| D{점 개수가 ndots 이상인가}
+  D -->|예| ABS
+  D -->|아니오| S[search 접미사를 하나씩 붙여 질의]
+  S --> R{답이 왔는가}
+  R -->|예| DONE[해석 완료]
+  R -->|모두 NXDOMAIN| ABS
+```
+
+ndots가 5인 이유는 Service의 완전한 이름 때문이다. `svc.ns.svc.cluster.local`은 점이 4개다. 점이 4개 이하인 이름이 모두 search 목록을 먼저 거치게 하려면 기준이 5여야 한다. 그래서 `web`, `web.ns`, `web.ns.svc` 같은 단축형이 모두 동작한다.
+
+대가는 외부 도메인이다. `api.example.com`은 점이 2개라서 5보다 작고, 외부 이름인데도 search 목록을 먼저 거친다. 각 시도마다 A(IPv4 주소)와 AAAA(IPv6 주소) 두 레코드 질의가 나간다. search 접미사가 $S$개이면 질의는 대략 다음과 같다.
+
+$$
+Q = 2 \times (S + 1)
+$$
+
+기본 3개 접미사라면 $Q = 8$이다. 노드의 search 도메인이 하나 더 붙으면 $S = 4$라서 10이 된다. 정답은 마지막 한 쌍뿐이고 나머지는 NXDOMAIN이다.
+
+```text
+Pod (ns=app) resolves api.example.com   (2 dots < ndots:5)
+
+1) api.example.com.app.svc.cluster.local.   A + AAAA -> NXDOMAIN
+2) api.example.com.svc.cluster.local.       A + AAAA -> NXDOMAIN
+3) api.example.com.cluster.local.           A + AAAA -> NXDOMAIN
+4) api.example.com.                         A + AAAA -> answer
+
+4 names x 2 types = 8 UDP queries for 1 real answer
+```
+
+Pod 안에서 패킷을 직접 잡아 보면 이 증폭이 그대로 보인다. 같은 이름을 끝에 점을 붙여 다시 조회하면 한 쌍만 나간다.
+
+```bash
+kubectl -n lab-dns exec net -- sh -c '
+ tcpdump -l -ni any udp port 53 2>/dev/null &
+ sleep 2; getent ahosts api.example.com >/dev/null; sleep 2; kill %1'
+```
+
+관찰 포인트는 `api.example.com.lab-dns.svc.cluster.local.`처럼 같은 이름에 접미사가 붙은 질의가 연달아 나오고, 각각에 NXDomain 응답이 따른다는 것이다. 이름을 `api.example.com.`으로 바꾸면 A와 AAAA 한 쌍만 보인다. 외부 인터넷이 막혀 있으면 마지막 질의는 실패하지만 증폭은 똑같이 관찰된다.
+
+## 3. 서버 쪽: CoreDNS는 무엇을 직접 답하나
+
+질의는 Pod에서 kube-dns Service의 ClusterIP로 나간다. 그 주소는 가상 IP이므로 kube-proxy 규칙이 CoreDNS Pod 중 하나로 DNAT(Destination NAT, 목적지 주소를 바꿔 쓰는 변환)한다. 노드 커널의 conntrack(connection tracking)은 이 변환을 연결 단위 엔트리로 기억해 응답 패킷을 되돌려 놓는다. 즉 DNS 질의도 일반 Service 트래픽과 같은 경로를 탄다. 이 사실이 4절의 지연 문제로 이어진다.
+
+```text
+Pod resolver
+   |  UDP 53 to 10.96.0.10 (kube-dns ClusterIP)
+   v
+node netfilter: conntrack entry + DNAT
+   |
+   v
+CoreDNS Pod
+   |-- kubernetes plugin: cluster.local zone, answered from watch cache
+   |-- cache plugin:      repeated names answered locally
+   `-- forward plugin:    everything else goes to upstream DNS
+```
+
+CoreDNS의 `kubernetes` 플러그인은 apiserver를 watch해서 Service와 EndpointSlice를 메모리에 들고 있다. 그래서 `cluster.local` 존의 질의는 상위 서버에 묻지 않고 직접 답한다. 2절의 1) \~ 3)이 NXDOMAIN으로 빨리 끝나는 이유다. 그 외 이름은 `forward`가 상위 DNS로 보낸다. `kubernetes` 플러그인이 붙이는 응답 TTL의 기본값은 5초다.
+
+레코드 모양은 Service 종류에 따라 다르다. ClusterIP Service는 ClusterIP 하나를, headless Service(`clusterIP: None`)는 준비된 Pod IP 여러 개를 A 레코드로 돌려준다.
+
+```bash
+kubectl -n lab-dns exec net -- dig +short web
+kubectl -n lab-dns exec net -- dig +short web-headless
+```
+
+첫 줄은 IP 하나, 둘째 줄은 `kubectl get pod -o wide`의 Pod IP와 같은 여러 개가 나온다. dig은 resolv.conf의 search를 자동 적용하지 않으므로 빈 결과가 나오면 `web.lab-dns.svc.cluster.local`이나 `+search`를 쓴다. headless 응답을 받은 gRPC 같은 장수 연결 클라이언트는 한 Pod에 고정되기 쉽고, DNS 캐시 기간 동안 죽은 Pod IP를 쓸 수도 있다.
+
+Pod IP를 대시로 적은 레코드(`1-2-3-4.ns.pod.cluster.local`)는 `pods` 옵션에 달려 있다. 기본값 `disabled`는 항상 NXDOMAIN을 돌려주고, `verified`는 같은 네임스페이스에 그 IP의 Pod가 있을 때만 답하는 대신 모든 Pod를 watch하므로 메모리를 더 쓴다.
+
+## 4. 정확히 5초 걸리는 DNS
+
+외부 호출이 가끔 정확히 5초씩 늦는 증상은 DNS에서 가장 유명한 패턴이다. 원인은 resolver가 A와 AAAA를 같은 소켓, 같은 출발지 포트로 거의 동시에 보내는 데 있다. 두 패킷이 같은 5-tuple(출발지 IP와 포트, 목적지 IP와 포트, 프로토콜)을 갖고, 둘 다 conntrack 엔트리가 아직 없는 상태에서 DNAT를 받으면 엔트리 삽입 경합이 생길 수 있다. 이때 한쪽 패킷이 버려진다. 이 메커니즘은 커뮤니티 분석과 원문 정리에 기반하며, 커널과 kube-proxy 버전에 따라 발생 정도가 다르다.
+
+```mermaid
+sequenceDiagram
+  participant R as Pod resolver
+  participant N as 노드 netfilter
+  participant C as CoreDNS
+  R->>N: A 질의 (src port X)
+  R->>N: AAAA 질의 (같은 src port X)
+  N->>C: A 질의 DNAT 완료
+  Note over N: 같은 튜플의 conntrack 엔트리 생성 경합
+  N--xC: AAAA 질의 drop
+  C-->>R: A 응답만 도착
+  Note over R: AAAA 응답 대기, timeout 5초
+  R->>N: AAAA 재전송
+  C-->>R: AAAA 응답
+  Note over R: 호출 하나가 5초 지연
+```
+
+resolver의 기본 timeout이 5초이므로 지연이 5초 또는 5의 배수로 나타난다. 이 경합을 만드는 conntrack의 동작은 [NAT와 conntrack](/posts/cs/network/nat-conntrack/)에서 따로 다룬다. resolv.conf의 `single-request-reopen` 옵션(glibc 2.9 이상)은 A와 AAAA가 같은 포트로 오고 응답이 하나만 오면 소켓을 새로 열어 두 번째 질의를 보내게 해서 이 증상을 줄인다. kind 같은 소규모 환경에서는 트래픽 규모와 커널 버전 때문에 경합을 재현하기 어렵다.
+
+## 5. 증폭과 지연을 줄이는 방법
+
+원인이 둘이므로 대책도 둘로 나뉜다. 쿼리 수를 줄이는 쪽과, DNAT와 conntrack 경로를 우회하는 쪽이다.
+
+| 방법 | 효과 | 대가 |
+|---|---|---|
+| FQDN 끝에 점(`api.example.com.`) | search 확장을 완전히 피한다 | 설정과 코드를 고쳐야 하고, 일부 클라이언트의 TLS SNI 처리에 주의가 필요하다 |
+| Pod의 ndots를 1\~2로 낮춤 | 외부 도메인 질의가 줄어든다 | `web.ns` 같은 부분 이름이 이름 그대로 먼저 시도되어 해석 규칙이 바뀐다 |
+| CoreDNS autopath | 서버가 search를 대신 수행해 왕복이 준다 | `pods verified`가 필요해 모든 Pod를 watch하고, 소스 IP로 Pod를 식별해야 한다. 최종 답이 NXDOMAIN이면 클라이언트가 search를 다시 돌아 효과가 없다 |
+| NodeLocal DNSCache | 노드 로컬 캐시, 상위로는 TCP를 쓸 수 있어 conntrack 경합과 UDP 엔트리 부담이 준다 | 노드마다 DaemonSet을 운영해야 하고 캐시 장애의 영향이 노드 단위다 |
+| CoreDNS 레플리카 확대 | QPS를 수용한다 | 여전히 Service(DNAT) 경로를 지난다 |
+
+NodeLocal DNSCache는 Kubernetes v1.18부터 Stable이다. 공식 문서는 이 방식이 iptables DNAT와 연결 추적을 건너뛰어 conntrack 경합을 줄이고 UDP DNS 엔트리가 conntrack 테이블을 채우는 일을 막는다고 설명한다. UDP 엔트리는 타임아웃(기본 `nf_conntrack_udp_timeout` 30초)까지 남지만 TCP 엔트리는 연결이 닫히면 지워진다는 차이도 든다.
+
+ndots를 낮춘 Pod는 이렇게 만들어 비교한다.
+
+```bash
+kubectl -n lab-dns exec ndots1 -- cat /etc/resolv.conf
+```
+
+`ndots1`은 `dnsConfig.options`에 `ndots: "1"`을 준 Pod다. 출력에 `options ndots:1`이 보이고, `api.example.com`은 점이 1개로 기준을 채워 바로 이름 그대로 질의된다. 반대로 `web.lab-dns` 같은 부분 이름이 외부로 먼저 나가거나 실패할 수 있으니 내부 호출은 FQDN이나 같은 네임스페이스의 단축 이름만 쓰도록 규칙을 맞춰야 한다.
+
+## 6. DNS가 느려질 때 번지는 경로
+
+DNS가 응답하지 않으면 resolver는 timeout을 기다린 뒤 재시도한다. 그래서 애플리케이션 로그에는 원인 없는 "몇 초 지연"으로 남는다. 도달할 수 없는 nameserver를 `dnsPolicy: None`으로 일부러 지정한 Pod에서 확인할 수 있다. `kube-system`은 건드리지 않고 실습 네임스페이스의 Pod만 바꾼다.
+
+```bash
+kubectl -n lab-dns exec baddns -- sh -c 'time getent hosts web.lab-dns.svc.cluster.local; echo rc=$?'
+```
+
+`baddns`의 nameserver는 존재하지 않는 `10.255.255.53`이다. 결과는 `rc=2`와 함께 수 초에서 수십 초의 real 시간이다. 정상 Pod에서는 같은 이름이 즉시 풀리므로 "DNS 서버 도달성 문제"로 범위를 좁힐 수 있다. 진단 순서는 resolv.conf의 nameserver 확인, `dig @서버 이름 +time=2 +tries=1`로 서버 직접 질의, 정상 Pod와 비교다.
+
+장애가 번지는 경로는 세 가지다.
+
+- **재시도 폭증**: DNS가 느려지면 새 연결이 막히고, 재시도가 질의를 더 늘려 CoreDNS 부하를 키운다.
+- **컨트롤 플레인 의존**: CoreDNS는 apiserver watch에 기대므로 시작 시 동기화가 끝나기 전에는 해당 기록에 SERVFAIL을 낸다. `startup_timeout`의 기본값은 5초다.
+- **지연 발현**: 이미 맺은 TCP 연결은 IP 기반이라 유지된다. 실패는 새 연결, 재연결, DNS 캐시 만료 시점에 나타나서 장애가 한참 뒤에 터진다.
+
+세 번째 경로의 사례가 OpenAI의 2024-12-11 장애다. 공식 postmortem에 따르면 15:12 PST에 배포한 텔레메트리 서비스가 모든 노드에서 비용이 큰 Kubernetes API 호출을 일으켜 대형 클러스터의 API 서버가 마비되었고, 15:16부터 19:38 PST까지 서비스가 크게 저하되었다. 데이터 플레인은 컨트롤 플레인 없이도 돌지만 DNS 해석은 API 서버에 의존했다. 캐시된 DNS 레코드가 이후 20분에 걸쳐 만료되면서 서비스가 차례로 실패했고, 그 지연 때문에 문제가 드러나기 전에 배포가 전체로 퍼졌다. 원인 서비스를 지우려면 API 서버에 접근해야 했기 때문에 복구도 늦어졌다.
+
+## 결론
+
+클러스터 DNS의 기본값은 편의와 비용을 맞바꾼 설계다. `ndots:5`와 3개의 search 접미사 덕분에 `web`, `web.ns` 같은 짧은 이름이 풀리지만, 점이 5개 미만인 외부 이름도 search 목록을 먼저 거쳐 질의가 $2 \times (S + 1)$배로 늘어난다. 그 질의가 UDP로 kube-proxy의 DNAT와 conntrack을 지나므로, 증폭은 부하가 아니라 간헐적 5초 지연으로도 나타난다.
+
+실무 순서는 이렇다. 외부 도메인이 많으면 FQDN 점이나 ndots 조정으로 질의를 줄이고, 규모가 크면 NodeLocal DNSCache로 conntrack 경로를 우회한다. 장애 때는 resolv.conf, CoreDNS의 NXDOMAIN 비율, 정상 Pod와의 비교 순서로 좁힌다.
+
+다음 글은 DNS와 같은 conntrack 경로 위에서 동작하는 [L4 vs L7 로드 밸런싱](/posts/cs/network/l4-vs-l7-load-balancing/)이다.
+
+## 출처
+
+- [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/)
+- [Using NodeLocal DNSCache in Kubernetes Clusters](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/)
+- [CoreDNS kubernetes plugin](https://coredns.io/plugins/kubernetes/)
+- [CoreDNS autopath plugin](https://coredns.io/plugins/autopath/)
+- [resolv.conf(5) man page](https://man7.org/linux/man-pages/man5/resolv.conf.5.html)
+- [OpenAI, 2024-12-11 incident postmortem](https://status.openai.com/incidents/ctrsv3lwd797)

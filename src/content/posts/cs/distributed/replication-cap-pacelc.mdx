@@ -360,12 +360,14 @@ PNUTS는 Abadi가 CAP만으로는 설계를 설명할 수 없다는 근거로 �
 - CAP는 "셋 중 둘"이 아니라 "네트워크 분할 중에는 선형화 가능한 일관성과 모든 요청에 대한 응답을 동시에 가질 수 없다"는 정리다.
 - PACELC는 분할이 없는 평상시에도 복제가 지연과 일관성의 선택을 강요한다는 점을 더한다. 실제 설계에서는 이 평상시 선택이 더 자주, 더 크게 작동한다.
 
+MySQL과 PostgreSQL에서 동기, 비동기, 반동기 복제가 실제로 어떻게 동작하고 페일오버 때 무엇을 잃는지는 [데이터베이스 복제와 페일오버](/posts/cs/database/database-replication-failover/)에서 자세히 다룬다.
+
 ---
 
 ## 출처
 
 - Eric Brewer, [CAP Twelve Years Later: How the "Rules" Have Changed](https://www.infoq.com/articles/cap-twelve-years-later-how-the-rules-have-changed/), IEEE Computer, 2012 (InfoQ 재게재)
-- Daniel J. Abadi, [Consistency Tradeoffs in Modern Distributed Database System Design](https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf), IEEE Computer, 2012년 2월
+- Daniel J. Abadi, [Consistency Tradeoffs in Modern Distributed Database System Design](https://www.cs.umd.edu/\~abadi/papers/abadi-pacelc.pdf), IEEE Computer, 2012년 2월
 - Seth Gilbert, Nancy Lynch, [Brewer's Conjecture and the Feasibility of Consistent, Available, Partition-Tolerant Web Services](https://groups.csail.mit.edu/tds/papers/Gilbert/Brewer6.ps), ACM SIGACT News, 2002 (MIT TDS 그룹 사본)
 - MySQL 8.4 Reference Manual, [Semisynchronous Replication](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html)
 - MySQL 8.4 Reference Manual, [Replication Source Options and Variables](https://dev.mysql.com/doc/refman/8.4/en/replication-options-source.html)
