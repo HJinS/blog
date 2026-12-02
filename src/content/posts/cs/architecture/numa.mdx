@@ -10,6 +10,7 @@ tags:
   - linux
   - memory
 description: 멀티 소켓 서버에서 메모리 접근 속도가 위치마다 다른 이유를 이해하고, 여유 메모리가 충분한데도 스왑이 터지는 swap insanity가 왜 생기며 interleave가 무엇을 바꾸는지 따라간다.
+order: 4
 ---
 
 ## 개요
@@ -212,7 +213,7 @@ DB 워크로드의 병목은 대개 메모리 접근 지연이 아니다. 디스
 - interleave는 이 쏠림을 막는 대신 평균 지연을 조금 올린다. 단일 프로세스가 노드 하나보다 클 때 효과가 크고, 메모리 지연이 지배적인 워크로드에서는 비용이 드러난다.
 - 진단은 `numactl --hardware`, `numastat -m`, `numa_maps` 순서이고, `numa_maps`는 운영 서버에서 자주 읽지 않는다.
 
-다음 글 [파이프라인, 분기 예측, Spectre](/posts/cs/architecture/pipeline-branch-prediction-spectre/)에서는 메모리를 떠나 CPU 코어 안에서 명령이 어떻게 처리되는지 본다.
+다음 글 [ISA: CISC와 RISC](/posts/cs/architecture/isa-cisc-risc/)에서는 메모리를 떠나 CPU가 실행하는 명령어 자체를 보고, 이어서 [파이프라인, 분기 예측, Spectre](/posts/cs/architecture/pipeline-branch-prediction-spectre/)에서 CPU 코어 안에서 명령이 어떻게 처리되는지 본다.
 
 ## 출처
 

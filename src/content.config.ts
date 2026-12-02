@@ -15,6 +15,9 @@ const posts = defineCollection({
       title: z.string(),
       featured: z.boolean().optional(),
       draft: z.boolean().optional(),
+      // Reading order within the post's category (prev/next navigation).
+      // Lower comes first; posts without it follow, by pubDatetime.
+      order: z.number().optional(),
       tags: z.array(z.string()).default(["others"]),
       ogImage: image().or(z.string()).optional(),
       description: z.string(),

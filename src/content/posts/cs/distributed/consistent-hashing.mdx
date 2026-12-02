@@ -10,6 +10,7 @@ tags:
   - load-balancing
   - sharding
 description: 서버 수가 바뀔 때 키 이동을 줄이는 일관된 해싱의 Ring, Rendezvous, Jump, Maglev, bounded loads를 조회 비용과 균형 기준으로 비교한다.
+order: 9
 ---
 
 ## 개요
@@ -209,7 +210,7 @@ Redis Cluster
 
 일관된 해싱의 목표는 하나다. 서버가 바뀔 때 이동하는 키를 $\frac{1}{N+1}$ 근처로 줄이는 것이다. 어떤 방식을 고를지는 무엇을 비싸게 여기는지에 달려 있다. 임의 노드를 자주 넣고 빼면 Ring과 vnode, 자료구조 없이 단순하게 가려면 Rendezvous, 번호 끝에서만 늘리는 샤딩이면 Jump, 패킷 단위 $O(1)$ 조회가 필요하면 Maglev가 맞는다. 해시가 균등해도 hot key 때문에 한 서버가 포화되면 bounded loads나 복제로 따로 막아야 한다.
 
-다음 글 [Merkle 트리](/posts/cs/algorithm/merkle-tree/)에서는 서버 사이의 데이터가 같은지를 해시 트리로 빠르게 비교하는 방법을 본다.
+알고리즘 시리즈의 [Merkle 트리](/posts/cs/algorithm/merkle-tree/)에서는 서버 사이의 데이터가 같은지를 해시 트리로 빠르게 비교하는 방법을 본다.
 
 ## 출처
 

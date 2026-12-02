@@ -10,6 +10,7 @@ tags:
   - netfilter
   - kubernetes
 description: NAT가 응답 패킷을 되돌리려면 왜 연결 상태를 기억해야 하는지, 리눅스 conntrack 테이블의 구조와 상태, 타임아웃, 테이블이 가득 찰 때의 동작과 대응을 이해한다.
+order: 8
 ---
 
 ## 개요
@@ -251,7 +252,7 @@ NAT는 첫 패킷의 주소를 바꾸는 일보다 그 뒤를 기억하는 일�
 
 쿠버네티스의 ClusterIP, 소스 IP 소실, DNS 5초 지연, NetworkPolicy는 모두 이 테이블의 성질에서 나온다. 노드에서 원인 모를 연결 실패가 보이면 `nf_conntrack_count`와 `conntrack -S`부터 확인한다.
 
-[다음 글](/posts/cs/network/http2-vs-http3-quic/)에서는 연결 하나 위에 여러 요청을 싣는 HTTP/2와, TCP 대신 UDP 위에서 연결을 다시 설계한 HTTP/3(QUIC)를 본다.
+[다음 글](/posts/cs/network/tls13-handshake/)에서는 TCP 연결 위에 얹는 보안 계층인 TLS 1.3을 보고, 이어서 [HTTP/2 vs HTTP/3](/posts/cs/network/http2-vs-http3-quic/)에서는 연결 하나 위에 여러 요청을 싣는 HTTP/2와, TCP 대신 UDP 위에서 연결을 다시 설계한 HTTP/3(QUIC)를 본다.
 
 ## 출처
 

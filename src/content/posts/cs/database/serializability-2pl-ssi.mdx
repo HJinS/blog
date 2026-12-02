@@ -9,6 +9,7 @@ tags:
   - transaction
   - concurrency
 description: 직렬 가능성을 선행 그래프로 판별하는 법과, 2PL은 락 대기로, SSI는 rw 의존 감시 후 abort로 같은 write skew를 막는 과정을 당직 의사 예시로 비교한다.
+order: 9
 ---
 
 ## 개요
@@ -226,7 +227,7 @@ COMMIT -> 당직 1명(Bob)
 
 `count(*)`는 "당직인 의사"라는 **조건**을 읽는다. 그 사이 누군가 당직 의사를 새로 INSERT하면 읽은 결과가 달라진다. 이런 새 행을 막으려면 행뿐 아니라 조건 범위도 잠가야 한다. 이를 **술어 락**(predicate lock)이라 한다.
 
-InnoDB는 인덱스의 행과 그 사이 간격을 함께 잠그는 넥스트 키 락으로 이를 근사한다. 자세한 동작은 [갭 락 글](/posts/cs/database/innodb-gap-next-key-lock/)에서 다뤘다.
+InnoDB는 인덱스의 행과 그 사이 간격을 함께 잠그는 넥스트 키 락으로 이를 근사한다. 자세한 동작은 [다음 글](/posts/cs/database/innodb-gap-next-key-lock/)에서 다룬다.
 
 ### 생기는 문제
 

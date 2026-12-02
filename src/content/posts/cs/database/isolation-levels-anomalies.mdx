@@ -9,11 +9,12 @@ tags:
   - transaction
   - concurrency
 description: 재고 차감 예시로 격리 수준이 왜 필요한지, ANSI 4단계가 막는 현상과 막지 못하는 현상, 그리고 MySQL과 PostgreSQL의 기본값이 실제로 무엇을 보장하는지 이해한다.
+order: 7
 ---
 
 ## 개요
 
-[앞 글](/posts/cs/database/wal-aries-crash-recovery/)에서는 트랜잭션이 장애가 나도 사라지지 않게 만드는 방법을 봤다. 이번 글은 ACID의 I, 즉 격리(isolation)를 다룬다. 장애가 없어도 트랜잭션 두 개가 동시에 돌면 데이터가 틀어질 수 있다.
+[WAL과 크래시 복구 글](/posts/cs/database/wal-aries-crash-recovery/)에서는 트랜잭션이 장애가 나도 사라지지 않게 만드는 방법을 봤다. 이번 글은 ACID의 I, 즉 격리(isolation)를 다룬다. 장애가 없어도 트랜잭션 두 개가 동시에 돌면 데이터가 틀어질 수 있다.
 
 이 글이 답하는 질문은 두 가지다.
 

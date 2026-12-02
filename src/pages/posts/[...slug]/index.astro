@@ -11,6 +11,7 @@ import {
   getPostUrl,
 } from "@/utils/getPostPaths";
 import { getSortedPosts } from "@/utils/getSortedPosts";
+import { type AdjacentPost, getAdjacentPosts } from "@/utils/getAdjacentPosts";
 import { toTransitionName } from "@/utils/toTransitionName";
 import EditPost from "./_components/EditPost.astro";
 import ShareLinks from "./_components/ShareLinks.astro";
@@ -22,36 +23,17 @@ import config from "@/config";
 export async function getStaticPaths() {
   const posts = await getCollection("posts");
   const sortedPosts = getSortedPosts(posts);
+  const adjacentPosts = getAdjacentPosts(sortedPosts);
 
-  return sortedPosts.map((post, index) => ({
+  return sortedPosts.map(post => ({
     params: { slug: getPostSlug(post.id, post.filePath) },
     props: {
       post,
-      prevPost:
-        index > 0
-          ? {
-              id: sortedPosts[index - 1].id,
-              title: sortedPosts[index - 1].data.title,
-              filePath: sortedPosts[index - 1].filePath,
-            }
-          : null,
-      nextPost:
-        index < sortedPosts.length - 1
-          ? {
-              id: sortedPosts[index + 1].id,
-              title: sortedPosts[index + 1].data.title,
-              filePath: sortedPosts[index + 1].filePath,
-            }
-          : null,
+      prevPost: adjacentPosts.get(post.id)?.prevPost ?? null,
+      nextPost: adjacentPosts.get(post.id)?.nextPost ?? null,
     },
   }));
 }
-
-type AdjacentPost = {
-  id: string;
-  title: string;
-  filePath: string | undefined;
-} | null;
 
 type Props = {
   post: CollectionEntry<"posts">;

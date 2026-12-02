@@ -9,11 +9,12 @@ tags:
   - concurrency
   - deadlock
 description: 계좌 이체 예시로 데드락이 생기는 과정과 Coffman 4조건을 따라가고, 각 조건을 깨는 방법과 Mars Pathfinder의 우선순위 역전 사례까지 이해한다.
+order: 8
 ---
 
 ## 개요
 
-[뮤텍스 글](/posts/cs/os/mutex-semaphore-spinlock/)에서는 락으로 임계 구역을 지키는 방법을, [앞 글](/posts/cs/os/condition-variable-monitor/)에서는 락을 쥔 채 조건을 기다리는 방법을 봤다. 락은 데이터를 지켜 주지만, 락을 두 개 이상 잡기 시작하면 새로운 종류의 문제가 생긴다. 프로그램이 에러 없이 조용히 멈추는 문제다.
+[뮤텍스 글](/posts/cs/os/mutex-semaphore-spinlock/)에서는 락으로 임계 구역을 지키는 방법을, [조건 변수 글](/posts/cs/os/condition-variable-monitor/)에서는 락을 쥔 채 조건을 기다리는 방법을, [앞 글](/posts/cs/os/semaphore-bounded-buffer-backpressure/)에서는 세마포어로 남은 자원 수를 세는 방법을 봤다. 락은 데이터를 지켜 주지만, 락을 두 개 이상 잡기 시작하면 새로운 종류의 문제가 생긴다. 프로그램이 에러 없이 조용히 멈추는 문제다.
 
 이 글이 답하는 질문은 두 가지다.
 

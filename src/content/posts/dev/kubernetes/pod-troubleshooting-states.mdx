@@ -10,6 +10,7 @@ tags:
   - oom
   - crashloopbackoff
 description: STATUS 문자열을 증상으로만 보고 Events와 lastState에서 원인을 확정하는 순서로 Pending, ImagePullBackOff, CrashLoopBackOff, OOMKilled를 추적한다.
+order: 29
 ---
 
 ## 개요
@@ -235,7 +236,7 @@ Pod 장애 추적의 핵심은 STATUS를 증상으로만 쓰고, 원인은 Event
 - CrashLoopBackOff는 에러 코드가 아니라 재시작 대기 상태이고, 이유는 `lastState.terminated`와 `--previous` 로그에 있다.
 - 137은 SIGKILL이 왔다는 뜻일 뿐이고, `reason`이 `OOMKilled`인지 `Error`인지로 OOM과 강제 종료를 가른다.
 
-이 글로 쿠버네티스 시리즈는 끝이다. 장애는 대개 앞선 글들의 개념이 겹쳐 드러나는 곳이므로, 막히면 [전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)에서 해당 컴포넌트의 글로 돌아가 보면 된다. 이어서 CS 시리즈의 다음 글은 [DB 복제와 페일오버](/posts/cs/database/database-replication-failover/)다.
+이 글로 쿠버네티스 시리즈는 끝이다. 장애는 대개 앞선 글들의 개념이 겹쳐 드러나는 곳이므로, 막히면 [전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)에서 해당 컴포넌트의 글로 돌아가 보면 된다.
 
 ## 출처
 

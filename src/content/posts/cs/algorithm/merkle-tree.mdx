@@ -10,11 +10,12 @@ tags:
   - hash
   - anti-entropy
 description: 해시 값 하나로 전체를 요약하는 Merkle tree가 포함 증명과 복제본 비교를 로그 시간에 해내는 원리와, 트리 모양 규칙의 허점이 낳은 CVE-2012-2459를 정리한다.
+order: 12
 ---
 
 ## 개요
 
-[앞 글](/posts/cs/distributed/consistent-hashing/)에서는 키를 노드에 고르게 나누는 방법을 봤다. 이번 글은 그렇게 나뉜 복제본 둘이 "같은지, 다르다면 어디가 다른지"를 싸게 알아내는 문제다. 해시 테이블에서 쓰는 해시 함수의 성질은 [해시 테이블 글](/posts/cs/algorithm/hash-table/)을 참고한다.
+분산 시스템 시리즈의 [일관된 해싱](/posts/cs/distributed/consistent-hashing/)에서는 키를 노드에 고르게 나누는 방법을 봤다. 이번 글은 그렇게 나뉜 복제본 둘이 "같은지, 다르다면 어디가 다른지"를 싸게 알아내는 문제다. 해시 테이블에서 쓰는 해시 함수의 성질은 [해시 테이블 글](/posts/cs/algorithm/hash-table/)을 참고한다.
 
 이 글이 답하는 질문은 두 가지다.
 

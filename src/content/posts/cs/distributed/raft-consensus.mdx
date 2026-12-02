@@ -9,11 +9,12 @@ tags:
   - consensus
   - raft
 description: Raft가 term과 과반 투표로 리더를 하나만 뽑고, 로그를 과반에 복제해 커밋하며, 고립된 노드가 클러스터를 흔들지 않게 PreVote와 CheckQuorum을 쓰는 이유를 예시로 이해한다.
+order: 5
 ---
 
 ## 개요
 
-[앞 글](/posts/cs/distributed/consistency-models-quorum/)에서는 과반 쿼럼이 왜 읽기와 쓰기를 겹치게 만드는지 봤다. [복제 글](/posts/cs/distributed/replication-cap-pacelc/)에서는 리더 하나가 쓰기 순서를 정하는 리더 기반 복제를 봤다. 남은 질문은 "그 리더를 누가, 어떻게 안전하게 바꾸는가"다.
+[일관성 모델과 쿼럼 글](/posts/cs/distributed/consistency-models-quorum/)에서는 과반 쿼럼이 왜 읽기와 쓰기를 겹치게 만드는지, [앞 글](/posts/cs/distributed/failure-detectors/)에서는 노드의 죽음을 확신할 수 없다는 점을 봤다. [복제 글](/posts/cs/distributed/replication-cap-pacelc/)에서는 리더 하나가 쓰기 순서를 정하는 리더 기반 복제를 봤다. 남은 질문은 "그 리더를 누가, 어떻게 안전하게 바꾸는가"다.
 
 이 글이 답하는 질문은 두 가지다.
 
