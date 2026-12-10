@@ -26,6 +26,7 @@
     "dayjs": "^1.11.21",
     "katex": "^0.19.1",
     "lodash.kebabcase": "^4.1.1",
+    "mermaid": "^12.3.0",
     "preact": "^11.3.0",
     "rehype-callouts": "^2.1.2",
     "rehype-katex": "^7.0.1",
