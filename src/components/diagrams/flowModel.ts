@@ -4,14 +4,16 @@
  * end in a short result ("401 Unauthorized") or jump to another step by id
  * ("back to step 1"), which is the part mermaid draws as a tangle of edges.
  * A split runs two or more short lanes side by side; they join into the step
- * after the split, or end on their own when nothing follows.
+ * after the split, or end on their own when nothing follows. A step marked
+ * `end` stops its path, so a graph with several end points can still be laid
+ * out as one list.
  */
 
 export type FlowTone = "default" | "accent" | "danger" | "muted";
 
 export type FlowBranch = Readonly<{
-  /** Edge text, e.g. "예", "실패". */
-  label: string;
+  /** Edge text, e.g. "예", "실패"; omit for a plain line. */
+  label?: string;
   /** Jump to the step with this id. */
   goto?: string;
   /** Leave the flow here with this outcome. */
@@ -35,6 +37,13 @@ export type FlowStep = Readonly<{
   branches?: readonly FlowBranch[];
   /** Side inputs that feed into this step, e.g. a key or a message. */
   inputs?: readonly string[];
+  /**
+   * Side calls that go out of this step without leaving the path, e.g. the
+   * webhooks an admission phase calls.
+   */
+  outputs?: readonly string[];
+  /** The path stops here: no line to the next step, which a goto reaches. */
+  end?: boolean;
 }>;
 
 export type FlowLaneStep = Readonly<{
@@ -57,7 +66,7 @@ export type FlowSplit = Readonly<{ split: readonly FlowLane[] }>;
 export type FlowItem = FlowStep | FlowSplit;
 
 export type ResolvedExit = Readonly<{
-  label: string;
+  label?: string;
   tone: FlowTone;
   result?: string;
   target?: Readonly<{ number: number; title: string }>;
@@ -66,6 +75,7 @@ export type ResolvedExit = Readonly<{
 export type ResolvedStep = Readonly<{
   number: number;
   inputs: readonly string[];
+  outputs: readonly string[];
   title: string;
   detail?: string;
   kind: "step" | "decision";
@@ -75,6 +85,8 @@ export type ResolvedStep = Readonly<{
   continueLabel?: string;
   /** False when every branch leaves the path, so no line is drawn. */
   continues: boolean;
+  /** Marked `end` and not the last step: draw an end mark, not a line. */
+  ends: boolean;
 }>;
 
 export type ResolvedLane = Readonly<{
@@ -158,7 +170,7 @@ function resolveExit(
 ): ResolvedExit {
   if (branch.goto !== undefined && branch.result !== undefined) {
     throw new Error(
-      `FlowSteps: branch "${branch.label}" has both goto and result`
+      `FlowSteps: branch "${branch.label ?? ""}" has both goto and result`
     );
   }
   const tone = branch.tone ?? "default";
@@ -168,7 +180,7 @@ function resolveExit(
   const index = ids.get(branch.goto);
   if (index === undefined) {
     throw new Error(
-      `FlowSteps: branch "${branch.label}" jumps to unknown step "${branch.goto}"`
+      `FlowSteps: branch "${branch.label ?? ""}" jumps to unknown step "${branch.goto}"`
     );
   }
   return {
@@ -192,10 +204,18 @@ function resolveStep(
       `FlowSteps: step "${step.title}" has more than one branch that continues`
     );
   }
-  const continues = !isLast && (branches.length === 0 || continuing.length > 0);
+  const ends = step.end ?? false;
+  if (ends && continuing.length > 0) {
+    throw new Error(
+      `FlowSteps: step "${step.title}" ends but has a branch that continues`
+    );
+  }
+  const continues =
+    !isLast && !ends && (branches.length === 0 || continuing.length > 0);
   return {
     number: index + 1,
     inputs: step.inputs ?? [],
+    outputs: step.outputs ?? [],
     title: step.title,
     detail: step.detail,
     kind: step.kind ?? (branches.length > 1 ? "decision" : "step"),
@@ -205,6 +225,7 @@ function resolveStep(
       .map(branch => resolveExit(branch, steps, ids)),
     continueLabel: continues ? continuing[0]?.label : undefined,
     continues,
+    ends: ends && !isLast,
   };
 }
 

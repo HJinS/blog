@@ -3,8 +3,8 @@
  * Static step-and-branch flow chart (no client JS). Steps run top to bottom;
  * a decision continues down with one branch and shows the others as exits on
  * the right (below on narrow screens). A split shows lanes side by side that
- * join into the next step (stacked like a tree on narrow screens). See
- * NOTE.md for usage.
+ * join into the next step (stacked like a tree on narrow screens). Side
+ * inputs and outputs sit where the exits do. See NOTE.md for usage.
  */
 import { resolveFlow, type FlowItem, type FlowTone } from "./flowModel";
 
@@ -121,7 +121,10 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
             )}
           </li>
         ) : (
-          <li class="grid gap-x-4 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
+          <li
+            class="grid gap-x-4 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]"
+            data-stops={step.continues ? undefined : ""}
+          >
             <div
               class={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 ${cardTone(step.kind, step.tone)}`}
             >
@@ -145,7 +148,9 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
                 )}
               </div>
             </div>
-            {(step.exits.length > 0 || step.inputs.length > 0) && (
+            {(step.exits.length > 0 ||
+              step.inputs.length > 0 ||
+              step.outputs.length > 0) && (
               <ul class="exits m-0 flex list-none flex-col justify-center gap-1.5 p-0">
                 {step.inputs.map(input => (
                   <li class="exit input flex min-w-0 items-center gap-1.5 text-xs">
@@ -160,11 +165,26 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
                     </span>
                   </li>
                 ))}
+                {step.outputs.map(output => (
+                  <li class="exit output flex min-w-0 items-center gap-1.5 text-xs">
+                    <span class="text-muted-foreground shrink-0">
+                      <span class="sr-only">옆으로 나감:</span>
+                      <span aria-hidden="true">→</span>
+                    </span>
+                    <span
+                      class={`min-w-0 rounded border border-dashed px-1.5 py-0.5 break-keep ${CHIP_TONE.default}`}
+                    >
+                      {output}
+                    </span>
+                  </li>
+                ))}
                 {step.exits.map(exit => (
                   <li class="exit flex min-w-0 items-center gap-1.5 text-xs">
-                    <span class="text-muted-foreground shrink-0">
-                      {exit.label}
-                    </span>
+                    {exit.label && (
+                      <span class="text-muted-foreground shrink-0">
+                        {exit.label}
+                      </span>
+                    )}
                     <span class="text-muted-foreground" aria-hidden="true">
                       →
                     </span>
@@ -177,6 +197,15 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
                   </li>
                 ))}
               </ul>
+            )}
+            {step.ends && (
+              <div class="end col-start-1">
+                <span class="line" aria-hidden="true" />
+                <span class="stop" aria-hidden="true" />
+                <span class="end-label text-muted-foreground text-xs">
+                  <span class="sr-only">흐름 </span>끝
+                </span>
+              </div>
             )}
             {step.continues && (
               <div class="connector col-start-1">
@@ -268,6 +297,50 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
     border-top: 6px solid var(--muted-foreground);
     border-bottom: 0;
     content: "";
+  }
+
+  /*
+   * End of a path: a short line into an end mark (a ring around a dot), then
+   * room before the next step, which a goto reaches.
+   */
+  .end {
+    position: relative;
+    height: 1.9rem;
+    margin-bottom: 1rem;
+  }
+
+  .end .line {
+    position: absolute;
+    top: 0;
+    left: var(--x);
+    height: 1rem;
+    border-left: 1px solid var(--muted-foreground);
+    opacity: 0.7;
+  }
+
+  .end .stop {
+    position: absolute;
+    top: 1rem;
+    left: calc(var(--x) - 0.3rem + 0.5px);
+    width: 0.6rem;
+    height: 0.6rem;
+    border-radius: 9999px;
+    background: var(--muted-foreground);
+    box-shadow:
+      0 0 0 2px var(--background),
+      0 0 0 3px var(--muted-foreground);
+  }
+
+  .end-label {
+    position: absolute;
+    top: 0.85rem;
+    left: calc(var(--x) + 0.85rem);
+    line-height: 1;
+  }
+
+  /* A step whose branches all leave: room before the next path starts. */
+  li[data-stops]:not(:last-child, :has(.end)) {
+    margin-bottom: 1.25rem;
   }
 
   /* The fork bar or rail takes over, so no arrowhead into it. */
@@ -369,8 +442,9 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
     content: "↳";
   }
 
-  /* An input already shows its own arrow. */
-  .input::before {
+  /* An input or output already shows its own arrow. */
+  .input::before,
+  .output::before {
     display: none;
   }
 
@@ -382,7 +456,8 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
   }
 
   @media (min-width: 640px) {
-    .input::before {
+    .input::before,
+    .output::before {
       display: block;
     }
 

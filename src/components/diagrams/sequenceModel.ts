@@ -21,6 +21,8 @@ export type SequenceMessage = Readonly<{
   text: string;
   /** Dashed line, for responses. */
   reply?: boolean;
+  /** Never arrives: a cross instead of an arrowhead (mermaid's `-x`). */
+  lost?: boolean;
   tone?: SequenceTone;
 }>;
 
@@ -61,6 +63,7 @@ export type ResolvedMessage = Readonly<{
    */
   loopSide: "right" | "left";
   reply: boolean;
+  lost: boolean;
   tone: SequenceTone;
 }>;
 
@@ -143,6 +146,11 @@ function resolveMessage(
   const from = columnIndex(columns, message.from);
   const to = columnIndex(columns, message.to);
   const direction = from === to ? "self" : from < to ? "right" : "left";
+  if (direction === "self" && message.lost) {
+    throw new Error(
+      `SequenceTimeline: self message "${message.text}" cannot be lost`
+    );
+  }
   return {
     kind: "message",
     number,
@@ -157,6 +165,7 @@ function resolveMessage(
         ? "left"
         : "right",
     reply: message.reply ?? false,
+    lost: message.lost ?? false,
     tone: message.tone ?? "default",
   };
 }

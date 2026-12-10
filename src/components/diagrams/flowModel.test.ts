@@ -233,3 +233,62 @@ describe("resolveFlow with splits and inputs", () => {
     expect(() => resolveFlow([split, split])).toThrow("two splits in a row");
   });
 });
+
+describe("resolveFlow with outputs, ends and unlabelled branches", () => {
+  test("keeps side outputs of a step, empty by default", () => {
+    const [mutating, plain] = resolveFlow([
+      { title: "mutating 단계", outputs: ["mutating webhook과 정책"] },
+      { title: "스키마 검증" },
+    ]);
+    expect(mutating).toMatchObject({ outputs: ["mutating webhook과 정책"] });
+    expect(plain).toMatchObject({ outputs: [] });
+  });
+
+  test("stops the line after a step marked as an end", () => {
+    const steps = stepsOf([
+      {
+        title: "Ready인가",
+        branches: [{ label: "예" }, { label: "아니오", goto: "late" }],
+      },
+      { title: "Progressing 시간 갱신", end: true },
+      { id: "late", title: "기한이 지났는가" },
+    ]);
+    expect(steps[1]).toMatchObject({ continues: false, ends: true });
+    expect(steps[0]).toMatchObject({ ends: false });
+    expect(steps[2]).toMatchObject({ continues: false, ends: false });
+  });
+
+  test("does not mark the last step as an end", () => {
+    const [only] = stepsOf([{ title: "끝", end: true }]);
+    expect(only).toMatchObject({ continues: false, ends: false });
+  });
+
+  test("rejects an end step with a branch that continues", () => {
+    expect(() =>
+      resolveFlow([
+        { title: "a", end: true, branches: [{ label: "다음" }] },
+        { title: "b" },
+      ])
+    ).toThrow('step "a" ends but has a branch that continues');
+  });
+
+  test("allows branches without a label", () => {
+    const steps = stepsOf([
+      { id: "watch", title: "watch" },
+      {
+        title: "인증",
+        kind: "step",
+        branches: [{}, { label: "실패", result: "401", tone: "danger" }],
+      },
+      { title: "상태 갱신", branches: [{ goto: "watch" }] },
+    ]);
+    expect(steps[1]).toMatchObject({
+      kind: "step",
+      continues: true,
+      continueLabel: undefined,
+    });
+    expect(steps[2].exits).toEqual([
+      { tone: "default", target: { number: 1, title: "watch" } },
+    ]);
+  });
+});

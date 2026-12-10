@@ -29,6 +29,7 @@ const { row } = Astro.props;
       data-direction={row.direction}
       data-loop={row.direction === "self" ? row.loopSide : undefined}
       data-reply={row.reply ? "" : undefined}
+      data-lost={row.lost ? "" : undefined}
       data-tone={row.tone}
     >
       <p class="message m-0 text-xs leading-snug break-keep">
@@ -39,7 +40,8 @@ const { row } = Astro.props;
           <span class="sr-only">
             {row.number}. {row.fromLabel}
             {row.direction === "self" ? " 자체 처리" : ` → ${row.toLabel}`}
-            {row.reply ? " 응답" : ""}:
+            {row.reply ? " 응답" : ""}
+            {row.lost ? " (도달하지 못함)" : ""}:
           </span>
           {row.text}
         </span>
@@ -124,6 +126,25 @@ const { row } = Astro.props;
   .row[data-direction="left"] .arrow::after {
     left: 0;
     border-right: 7px solid var(--arrow);
+  }
+
+  /* A lost message ends in a cross instead of an arrowhead. */
+  .row[data-lost] .arrow::after {
+    top: -0.72rem;
+    border: 0;
+    color: var(--arrow);
+    font-size: 1.2rem;
+    font-weight: 700;
+    line-height: 1;
+    content: "×";
+  }
+
+  .row[data-lost][data-direction="right"] .arrow::after {
+    right: -0.25rem;
+  }
+
+  .row[data-lost][data-direction="left"] .arrow::after {
+    left: -0.25rem;
   }
 
   /* A self message loops out to the right of its lifeline. */
