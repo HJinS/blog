@@ -68,6 +68,17 @@ export function validateToken(label: string, raw: string): string | null {
   return null;
 }
 
+/** Keeps only operations whose key (and value for put) pass validateToken. */
+export function sanitizeOperations(
+  operations: readonly LruOperation[]
+): LruOperation[] {
+  return operations.filter(
+    op =>
+      validateToken("키", op.key) === null &&
+      (op.kind === "get" || validateToken("값", op.value) === null)
+  );
+}
+
 /** Hash map view: key -> node, in insertion (address) order. */
 export function toHashMapEntries(nodes: readonly LruNode[]): LruNode[] {
   return [...nodes].sort((a, b) => a.addr - b.addr);
@@ -119,7 +130,21 @@ function put(state: LruState, key: string, value: string): LruState {
 }
 
 function moveToHead(nodes: readonly LruNode[], node: LruNode): LruNode[] {
-  return [node, ...nodes.filter(other => other.key !== node.key)];
+  return moveToFront(nodes, node, other => other.key);
+}
+
+/**
+ * LRU recency order shared with other widgets: returns a new list with `item`
+ * at the front (most recently used) and any older copy of the same key
+ * removed. Works whether or not the item was already in the list.
+ */
+export function moveToFront<T>(
+  items: readonly T[],
+  item: T,
+  keyOf: (value: T) => string
+): T[] {
+  const key = keyOf(item);
+  return [item, ...items.filter(other => keyOf(other) !== key)];
 }
 
 function withStep(

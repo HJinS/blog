@@ -10,6 +10,7 @@ import {
   MAX_CAPACITY,
   MAX_TOKEN_LENGTH,
   MIN_CAPACITY,
+  sanitizeOperations,
   validateToken,
   type LruOperation,
   type LruState,
@@ -17,8 +18,8 @@ import {
 import { HashMapView, LinkedListView, StepLog } from "./LruViews";
 
 const DEFAULT_CAPACITY = 3;
-const DEMO_CAPACITY = 3;
-const DEMO_SCRIPT: readonly LruOperation[] = [
+const DEFAULT_EXAMPLE_CAPACITY = 3;
+const DEFAULT_EXAMPLE: readonly LruOperation[] = [
   { kind: "put", key: "1", value: "A" },
   { kind: "put", key: "2", value: "B" },
   { kind: "put", key: "3", value: "C" },
@@ -40,11 +41,22 @@ const primaryButton =
 const secondaryButton =
   "border-border bg-muted text-foreground rounded-md border px-3 py-1.5 text-sm";
 
-type Props = { initialCapacity?: number };
+type Props = {
+  /** Capacity the widget starts with (1~6). */
+  initialCapacity?: number;
+  /** Capacity the step-by-step example resets to (1~6). */
+  exampleCapacity?: number;
+  /** Operations the example button replays one at a time. */
+  exampleOperations?: readonly LruOperation[];
+};
 
 export default function LruCacheVisualizer({
   initialCapacity = DEFAULT_CAPACITY,
+  exampleCapacity = DEFAULT_EXAMPLE_CAPACITY,
+  exampleOperations = DEFAULT_EXAMPLE,
 }: Props) {
+  const demoCapacity = clampCapacity(exampleCapacity);
+  const demoScript = sanitizeOperations(exampleOperations);
   const [state, setState] = useState<LruState>(() =>
     createLruState(initialCapacity)
   );
@@ -87,11 +99,12 @@ export default function LruCacheVisualizer({
   };
 
   const handleDemoStep = () => {
-    const isFresh = demoIndex === 0 || demoIndex >= DEMO_SCRIPT.length;
-    const base = isFresh ? createLruState(DEMO_CAPACITY) : state;
+    if (demoScript.length === 0) return;
+    const isFresh = demoIndex === 0 || demoIndex >= demoScript.length;
+    const base = isFresh ? createLruState(demoCapacity) : state;
     const index = isFresh ? 0 : demoIndex;
     setError(null);
-    setState(applyOperation(base, DEMO_SCRIPT[index]));
+    setState(applyOperation(base, demoScript[index]));
     setDemoIndex(index + 1);
   };
 
@@ -99,8 +112,7 @@ export default function LruCacheVisualizer({
   const activeKey =
     lastStep?.outcome.kind === "miss" ? null : (lastStep?.outcome.key ?? null);
   const evicted = lastStep?.evicted ?? null;
-  const nextDemo =
-    demoIndex < DEMO_SCRIPT.length ? DEMO_SCRIPT[demoIndex] : null;
+  const nextDemo = demoIndex < demoScript.length ? demoScript[demoIndex] : null;
 
   return (
     <div
@@ -168,16 +180,22 @@ export default function LruCacheVisualizer({
         <button type="submit" class="hidden" tabIndex={-1} aria-hidden="true" />
       </form>
 
-      <div class="mt-3 flex flex-wrap items-center gap-2">
-        <button type="button" class={secondaryButton} onClick={handleDemoStep}>
-          {nextDemo
-            ? `예시 ${demoIndex + 1}/${DEMO_SCRIPT.length}: ${describeOperation(nextDemo)}`
-            : "예시 처음부터 다시"}
-        </button>
-        <span class="text-muted-foreground text-xs">
-          capacity {DEMO_CAPACITY}로 초기화한 뒤 한 단계씩 실행합니다.
-        </span>
-      </div>
+      {demoScript.length > 0 && (
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class={secondaryButton}
+            onClick={handleDemoStep}
+          >
+            {nextDemo
+              ? `예시 ${demoIndex + 1}/${demoScript.length}: ${describeOperation(nextDemo)}`
+              : "예시 처음부터 다시"}
+          </button>
+          <span class="text-muted-foreground text-xs">
+            capacity {demoCapacity}로 초기화한 뒤 한 단계씩 실행합니다.
+          </span>
+        </div>
+      )}
 
       <p
         class={`mt-3 min-h-6 font-mono text-sm wrap-break-word ${error ? "text-red-600 dark:text-red-400" : ""}`}
