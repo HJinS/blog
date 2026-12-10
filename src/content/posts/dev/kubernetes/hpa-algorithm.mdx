@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:35:00.000Z
-modDatetime: 2026-12-10T09:15:00.000Z
+modDatetime: 2026-12-10T11:20:00.000Z
 title: HPA 알고리즘, 비율 공식과 tolerance와 안정화 윈도우
 featured: false
 draft: false
@@ -16,6 +16,8 @@ postLayout: wide
 ---
 
 import HpaBoard from "@/components/interactive/k8s-board/hpa/HpaBoard";
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 
 ## 개요
@@ -39,22 +41,26 @@ HorizontalPodAutoscaler(HPA)는 Deployment 같은 워크로드의 replicas를 �
 
 HPA 컨트롤러는 kube-controller-manager 안에서 돌고, 기본 15초마다(`--horizontal-pod-autoscaler-sync-period`) 한 번씩 메트릭을 조회해 계산한다. 이 루프는 연속 프로세스가 아니라 주기적으로 깨어나는 루프다.
 
-```mermaid
-sequenceDiagram
-  participant K as kubelet (cAdvisor)
-  participant M as metrics-server
-  participant A as kube-apiserver
-  participant H as HPA controller
-  participant D as Deployment
-  K->>M: 사용량 스크레이프
-  H->>A: metrics.k8s.io 조회 (15초마다)
-  A->>M: 집계 API 전달
-  M-->>H: 파드별 CPU, 메모리
-  H->>H: 필요한 replicas 계산
-  H->>A: scale 서브리소스 PATCH
-  A->>D: replicas 변경
-  D->>D: ReplicaSet, Pod 증감, 기동
-```
+<SequenceTimeline
+  label="HPA의 측정, 계산, 변경, 기동 루프"
+  participants={[
+    { id: "K", label: "kubelet", detail: "cAdvisor" },
+    { id: "M", label: "metrics-server" },
+    { id: "A", label: "kube-apiserver" },
+    { id: "H", label: "HPA 컨트롤러" },
+    { id: "D", label: "Deployment" },
+  ]}
+  items={[
+    { from: "K", to: "M", text: "사용량 스크레이프" },
+    { from: "H", to: "A", text: "metrics.k8s.io 조회 (15초마다)" },
+    { from: "A", to: "M", text: "집계 API 전달" },
+    { from: "M", to: "H", text: "파드별 CPU, 메모리", reply: true },
+    { from: "H", to: "H", text: "필요한 replicas 계산" },
+    { from: "H", to: "A", text: "scale 서브리소스 PATCH" },
+    { from: "A", to: "D", text: "replicas 변경" },
+    { from: "D", to: "D", text: "ReplicaSet, Pod 증감, 기동" },
+  ]}
+/>
 
 이 루프에는 지연이 두 곳에 들어 있다. 하나는 사용량이 metrics-server에 반영되기까지의 측정 지연이고, 다른 하나는 새 파드가 스케줄되고 기동해서 Ready가 되기까지의 기동 지연이다. 새 파드의 사용량이 다시 측정되어야 다음 계산이 정확해진다.
 
@@ -108,18 +114,26 @@ $$
 
 공식의 `currentReplicas`는 소스에서 `spec.replicas`가 아니라 메트릭이 있는 Ready 파드 수(`readyPodCount`)다. 컨트롤러는 `ceil(비율 x readyPodCount)`로 계산하고, 5절처럼 메트릭 없는 파드나 준비 안 된 파드를 보정했을 때는 보정에 넣은 파드 수를 곱한다. 그래서 Pending이거나 아직 준비 안 된 파드가 있으면 곱하는 수가 replicas보다 작을 수 있다.
 
-```mermaid
-flowchart TD
-  A[메트릭 조회] --> B[삭제 중, Failed 파드 제외]
-  B --> C[미준비, 메트릭 없는 파드 보정]
-  C --> D[비율 = 현재값 / 목표값]
-  D --> E{비율이 tolerance 안인가}
-  E -- 예 --> F[변경 없음]
-  E -- 아니오 --> G[ceil 로 새 목표 계산]
-  G --> H[안정화 윈도우와 속도 정책 적용]
-  H --> I[min, max 범위로 자르기]
-  I --> J[scale 서브리소스 갱신]
-```
+<FlowSteps
+  label="HPA가 새 replicas를 정하는 순서"
+  steps={[
+    { title: "메트릭 조회" },
+    { title: "삭제 중, Failed 파드 제외" },
+    { title: "미준비, 메트릭 없는 파드 보정" },
+    { title: "비율 = 현재값 / 목표값" },
+    {
+      title: "비율이 tolerance 안인가",
+      branches: [
+        { label: "예", result: "변경 없음", tone: "muted" },
+        { label: "아니오" },
+      ],
+    },
+    { title: "ceil로 새 목표 계산" },
+    { title: "안정화 윈도우와 속도 정책 적용" },
+    { title: "min, max 범위로 자르기" },
+    { title: "scale 서브리소스 갱신", tone: "accent" },
+  ]}
+/>
 
 위 순서가 한 번의 계산 사이클이다. 이 절은 D와 G 단계를 다뤘고, 나머지는 이어지는 절에서 하나씩 본다.
 

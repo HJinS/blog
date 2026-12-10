@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:04:00.000Z
+modDatetime: 2026-12-10T11:19:00.000Z
 title: kube-apiserver 요청 처리, 인증 인가 어드미션 그리고 저장
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: kube-apiserver에 들어온 요청 하나가 인증, 인가, mutating 어드미션, 스키마 검증, validating 어드미션을 거쳐 etcd에 저장되기까지의 순서와 단계별 실패 응답을 정리한다.
 order: 2
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -25,21 +29,48 @@ order: 2
 
 핵심 아이디어는 한 문장이다. **요청은 인증 -> 인가 -> 어드미션 -> 검증 -> 저장 순서로 지나가고, 어느 단계에서 멈췄는지가 응답 코드로 드러난다.**
 
-```mermaid
-flowchart LR
-    C[Client] -->|TLS| H[HTTP handler]
-    H --> AN[Authentication]
-    AN -->|fail| E401[401]
-    AN --> AZ[Authorization]
-    AZ -->|deny| E403[403]
-    AZ --> M[Mutating admission]
-    M --> V[Object schema validation]
-    V -->|invalid| E422[422]
-    V --> VA[Validating admission]
-    VA --> S[(etcd)]
-    M -->|reject| ER[admission error]
-    VA -->|reject| ER
-```
+<FlowSteps
+  label="요청이 etcd에 닿기까지의 단계와 실패 응답"
+  steps={[
+    { title: "클라이언트", branches: [{ label: "TLS" }] },
+    { title: "HTTP 핸들러" },
+    {
+      title: "인증",
+      kind: "step",
+      branches: [{}, { label: "실패", result: "401", tone: "danger" }],
+    },
+    {
+      title: "인가",
+      kind: "step",
+      branches: [{}, { label: "거부", result: "403", tone: "danger" }],
+    },
+    {
+      title: "mutating 어드미션",
+      kind: "step",
+      branches: [
+        {},
+        { label: "거부", result: "어드미션 에러", tone: "danger" },
+      ],
+    },
+    {
+      title: "객체 스키마 검증",
+      kind: "step",
+      branches: [
+        {},
+        { label: "유효하지 않음", result: "422", tone: "danger" },
+      ],
+    },
+    {
+      title: "validating 어드미션",
+      kind: "step",
+      branches: [
+        {},
+        { label: "거부", result: "어드미션 에러", tone: "danger" },
+      ],
+    },
+    { title: "etcd" },
+  ]}
+/>
 
 단계별로 보면 다음과 같다.
 
@@ -131,15 +162,16 @@ kubectl auth can-i --list --as=system:serviceaccount:lab-sa:reader -n lab-sa
 
 어드미션은 생성, 수정, 삭제, connect(프록시) 요청에 동작하고, 인가가 보는 속성에 더해 객체의 내용까지 본다. 인증, 인가와 결정 방식이 다르다는 점이 중요하다. 인증은 하나만 성공하면 되고 인가도 하나만 허용하면 되지만, 어드미션은 **하나라도 거부하면 요청 전체가 즉시 거부된다.**
 
-```mermaid
-flowchart LR
-    IN[Authorized request] --> MA[Mutating phase]
-    MA --> SV[Schema validation]
-    SV --> VP[Validating phase]
-    VP --> OK[Persist to etcd]
-    MA -.-> MW[Mutating webhooks and policies]
-    VP -.-> VW[Validating webhooks and policies]
-```
+<FlowSteps
+  label="어드미션 두 단계"
+  steps={[
+    { title: "인가를 통과한 요청" },
+    { title: "mutating 단계", outputs: ["mutating 웹훅과 정책"] },
+    { title: "스키마 검증" },
+    { title: "validating 단계", outputs: ["validating 웹훅과 정책"] },
+    { title: "etcd에 저장" },
+  ]}
+/>
 
 어드미션은 두 단계로 돈다. 먼저 mutating 컨트롤러가 객체를 고치고, 그다음 validating 컨트롤러가 검사한다. ServiceAccount 컨트롤러처럼 두 역할을 다 하는 것도 있다.
 
@@ -170,23 +202,27 @@ v1.37 문서 기준으로 기본 활성화된 어드미션 플러그인은 20개
 
 `get`, `list`, `watch`는 객체를 바꾸지 않는다. 고칠 내용도 검사할 새 객체도 없으므로 어드미션 계층을 건너뛴다. 공식 문서는 어드미션 컨트롤러가 읽기를 막지 않으며 막을 수도 없다고 적는다.
 
-```mermaid
-sequenceDiagram
-    participant U as kubectl
-    participant A as kube-apiserver
-    participant E as etcd
-    U->>A: GET /api/v1/namespaces/lab-sa/pods
-    A->>A: authentication, authorization
-    A->>E: read
-    E-->>A: objects
-    A-->>U: 200 PodList
-    U->>A: POST /api/v1/namespaces/lab-sa/pods
-    A->>A: authentication, authorization
-    A->>A: mutating, schema validation, validating
-    A->>E: write
-    E-->>A: ok
-    A-->>U: 201 Created
-```
+<SequenceTimeline
+  label="읽기 요청과 쓰기 요청의 경로"
+  participants={[
+    { id: "U", label: "kubectl" },
+    { id: "A", label: "kube-apiserver" },
+    { id: "E", label: "etcd" },
+  ]}
+  items={[
+    { from: "U", to: "A", text: "GET /api/v1/namespaces/lab-sa/pods" },
+    { from: "A", to: "A", text: "인증, 인가" },
+    { from: "A", to: "E", text: "읽기" },
+    { from: "E", to: "A", text: "객체", reply: true },
+    { from: "A", to: "U", text: "200 PodList", reply: true },
+    { from: "U", to: "A", text: "POST /api/v1/namespaces/lab-sa/pods" },
+    { from: "A", to: "A", text: "인증, 인가" },
+    { from: "A", to: "A", text: "mutating, 스키마 검증, validating" },
+    { from: "A", to: "E", text: "쓰기" },
+    { from: "E", to: "A", text: "ok", reply: true },
+    { from: "A", to: "U", text: "201 Created", reply: true },
+  ]}
+/>
 
 이 차이에서 두 가지가 따라 나온다. 첫째, 읽기 권한을 제한하는 수단은 인가(RBAC)뿐이다. "이 Secret은 특정 조건에서만 읽게 하라"는 웹훅을 만들어도 읽기 요청에는 호출되지 않는다. 둘째, 어드미션 웹훅이 장애를 일으켜도 읽기는 계속 된다. 쓰기만 막히는 이상한 장애를 보면 먼저 웹훅을 의심할 근거가 된다.
 

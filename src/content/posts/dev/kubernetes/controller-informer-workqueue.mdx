@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:10:00.000Z
+modDatetime: 2026-12-10T11:19:00.000Z
 title: "컨트롤러의 내부: informer, workqueue, reconcile"
 featured: false
 draft: false
@@ -13,6 +14,10 @@ description: 쿠버네티스 컨트롤러가 이벤트를 키로 바꿔 줄 세�
 order: 6
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
+
 ## 개요
 
 Deployment의 replicas를 3으로 두고 Pod 하나를 지우면, 잠시 뒤 Pod가 다시 생긴다. 누가 "Pod가 지워졌다"는 소식을 듣고 "하나 더 만들어라"를 실행한 것처럼 보이지만, 실제 컨트롤러는 그 소식의 내용을 거의 쓰지 않는다. 컨트롤러가 보는 것은 **지금 몇 개인가**라는 현재 상태뿐이다.
@@ -21,13 +26,22 @@ Deployment의 replicas를 3으로 두고 Pod 하나를 지우면, 잠시 뒤 Pod
 
 컴포넌트 이름이 낯설다면 먼저 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를 읽는 것이 좋다. 이 글이 기대는 두 개념은 [resourceVersion과 낙관적 동시성](/posts/dev/kubernetes/resourceversion-optimistic-concurrency/)의 list와 watch, 그리고 [etcd](/posts/dev/kubernetes/etcd-raft-revision-compaction/)의 변경 이력이다. kind 클러스터 준비는 전체 지도 글에 있다.
 
-```mermaid
-flowchart LR
-  API["kube-apiserver"] -->|"watch 이벤트"| INF["informer: 로컬 캐시"]
-  INF -->|"키만 전달"| Q["workqueue"]
-  Q --> W["워커: reconcile"]
-  W -->|"차이만큼 쓰기"| API
-```
+<FlowSteps
+  label="컨트롤러의 watch, 큐, reconcile 고리"
+  steps={[
+    {
+      id: "api",
+      title: "kube-apiserver",
+      branches: [{ label: "watch 이벤트" }],
+    },
+    { title: "informer: 로컬 캐시", branches: [{ label: "키만 전달" }] },
+    { title: "workqueue" },
+    {
+      title: "워커: reconcile",
+      branches: [{ label: "차이만큼 쓰기", goto: "api" }],
+    },
+  ]}
+/>
 
 ## 1. 컨트롤러는 무엇을 하는 루프인가
 
@@ -102,16 +116,27 @@ workqueue는 처리할 키의 집합이자 큐다. 내부에는 세 자료구조
 
 Add 시 키가 이미 dirty에 있으면 아무것도 하지 않는다. 이것이 이벤트 폭주를 처리 한 번으로 합치는 방법이다. 워커가 처리 중인 키가 다시 Add되면 dirty에만 표시해 두고, 처리가 끝나고 Done이 불릴 때 큐로 되돌린다. 그래서 같은 키를 두 워커가 동시에 처리하지 않고, 컨트롤러 코드는 키 단위 락이 필요 없다.
 
-```mermaid
-stateDiagram-v2
-  [*] --> Waiting: Add 키가 없을 때
-  Waiting --> Waiting: Add 이미 대기 중이면 합쳐짐
-  Waiting --> Processing: 워커가 Get
-  Processing --> ProcessingDirty: 처리 중 Add
-  ProcessingDirty --> ProcessingDirty: 또 Add 해도 합쳐짐
-  Processing --> [*]: Done
-  ProcessingDirty --> Waiting: Done 이면 큐로 복귀
-```
+<StateDiagram
+  label="workqueue에서 키 하나의 상태"
+  states={[
+    { id: "Waiting" },
+    { id: "Processing", tone: "accent" },
+    { id: "ProcessingDirty", tone: "accent" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "Waiting", label: "Add, 키가 없을 때" },
+    { from: "Waiting", to: "Waiting", label: "Add, 이미 대기 중이면 합쳐짐" },
+    { from: "Waiting", to: "Processing", label: "워커가 Get" },
+    { from: "Processing", to: "ProcessingDirty", label: "처리 중 Add" },
+    {
+      from: "ProcessingDirty",
+      to: "ProcessingDirty",
+      label: "또 Add 해도 합쳐짐",
+    },
+    { from: "Processing", to: "[*]", label: "Done" },
+    { from: "ProcessingDirty", to: "Waiting", label: "Done이면 큐로 복귀" },
+  ]}
+/>
 
 이 구조는 중복을 합치는 생산자-소비자 큐다. 핸들러가 생산자, 워커가 소비자, processing 집합이 키 단위 상호 배제다. 큐가 가득 찰 때 생산자를 어떻게 다루는지는 [세마포어로 만드는 bounded buffer](/posts/cs/os/semaphore-bounded-buffer-backpressure/)에서 일반론으로 다룬다. 다만 workqueue는 키 집합이라 크기가 오브젝트 수로 한정되고, 같은 키는 합쳐지므로 무한히 쌓이지 않는다.
 
@@ -163,20 +188,24 @@ $$
 
 Deployment도 같은 방식이다. deployment 컨트롤러가 ReplicaSet을 만들면, 그 ReplicaSet이 replicaset 컨트롤러의 큐로 들어간다. 두 컨트롤러는 서로를 호출하지 않고 오브젝트를 통해 일을 넘긴다.
 
-```mermaid
-sequenceDiagram
-  participant U as kubectl
-  participant A as apiserver
-  participant D as deployment 컨트롤러
-  participant R as replicaset 컨트롤러
-  U->>A: Deployment web 생성 (replicas 3)
-  A-->>D: watch ADDED
-  D->>A: ReplicaSet 생성
-  A-->>R: watch ADDED
-  R->>A: Pod 3개 생성
-  A-->>R: Pod ADDED 3건
-  R->>A: status 갱신 (차이 0)
-```
+<SequenceTimeline
+  label="Deployment 생성이 컨트롤러 두 개를 거쳐 Pod가 되는 과정"
+  participants={[
+    { id: "U", label: "kubectl" },
+    { id: "A", label: "apiserver" },
+    { id: "D", label: "deployment 컨트롤러" },
+    { id: "R", label: "replicaset 컨트롤러" },
+  ]}
+  items={[
+    { from: "U", to: "A", text: "Deployment web 생성 (replicas 3)" },
+    { from: "A", to: "D", text: "watch ADDED", reply: true },
+    { from: "D", to: "A", text: "ReplicaSet 생성" },
+    { from: "A", to: "R", text: "watch ADDED", reply: true },
+    { from: "R", to: "A", text: "Pod 3개 생성" },
+    { from: "A", to: "R", text: "Pod ADDED 3건", reply: true },
+    { from: "R", to: "A", text: "status 갱신 (차이 0)" },
+  ]}
+/>
 
 핵심 장치가 `metadata.generation`과 `status.observedGeneration`이다. apiserver는 spec이 바뀔 때마다 generation을 1 올리고, 컨트롤러는 처리했다는 표시로 observedGeneration을 같은 값으로 쓴다. 둘이 다르면 컨트롤러가 최신 spec을 아직 반영하지 못했다는 뜻이다.
 

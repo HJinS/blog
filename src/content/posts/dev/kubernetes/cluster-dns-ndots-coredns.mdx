@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:31:00.000Z
-modDatetime: 2026-12-10T08:17:00.000Z
+modDatetime: 2026-12-10T11:19:00.000Z
 title: "클러스터 DNS, ndots:5와 CoreDNS가 만드는 쿼리 증폭"
 featured: false
 draft: false
@@ -15,6 +15,8 @@ order: 24
 ---
 
 import DnsNdotsCalculator from "@/components/interactive/dns-ndots/DnsNdotsCalculator";
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -30,16 +32,24 @@ DNS 자체의 일반 원리는 [DNS 해석과 TTL](/posts/cs/network/dns-resolut
 
 Pod 안의 `/etc/resolv.conf`는 이미지에 들어 있던 파일이 아니다. kubelet이 Pod를 만들 때 `dnsPolicy`에 따라 생성해 넣는다. 짧은 이름으로 Service를 찾는 기능은 전부 이 파일 한 장에서 시작한다.
 
-```mermaid
-flowchart LR
-  P[Pod spec의 dnsPolicy] --> K[kubelet이 resolv.conf 생성]
-  K --> CF[ClusterFirst: nameserver는 kube-dns ClusterIP]
-  K --> DF[Default: 노드의 resolv.conf 상속]
-  K --> NO[None: dnsConfig로 전부 직접 지정]
-  CF --> F[Pod 컨테이너의 /etc/resolv.conf]
-  DF --> F
-  NO --> F
-```
+<FlowSteps
+  label="dnsPolicy에 따른 resolv.conf 생성"
+  steps={[
+    { title: "Pod spec의 dnsPolicy" },
+    { title: "kubelet이 resolv.conf 생성" },
+    {
+      split: [
+        {
+          label: "ClusterFirst",
+          steps: [{ title: "nameserver는 kube-dns ClusterIP" }],
+        },
+        { label: "Default", steps: [{ title: "노드의 resolv.conf 상속" }] },
+        { label: "None", steps: [{ title: "dnsConfig로 전부 직접 지정" }] },
+      ],
+    },
+    { title: "Pod 컨테이너의 /etc/resolv.conf" },
+  ]}
+/>
 
 `dnsPolicy`를 지정하지 않으면 `ClusterFirst`가 쓰인다. 이 정책에서는 클러스터 도메인에 맞지 않는 질의(`www.kubernetes.io` 같은 이름)를 DNS 서버가 상위 서버로 전달한다. 정책별 차이는 아래와 같다.
 
@@ -72,23 +82,48 @@ Pod별로 값을 바꾸고 싶으면 `dnsConfig`의 `options`로 ndots 같은 �
 
 짧은 이름이 풀리는 이유는 resolver의 검색 목록 알고리즘이다. 규칙은 하나다. 이름에 포함된 점의 개수가 `ndots`보다 적으면 search 목록을 먼저 하나씩 붙여 시도하고, 전부 실패하면 마지막에 이름 그대로 시도한다. 점이 `ndots`개 이상이거나 이름이 점으로 끝나면 바로 이름 그대로 질의한다. 여기서 NXDOMAIN은 "그런 이름은 없다"는 DNS 응답 코드(Non-Existent Domain)다.
 
-```mermaid
-flowchart TD
-  N[이름 입력] --> E{끝에 점이 있는가}
-  E -->|예| ABS[이름 그대로 질의]
-  E -->|아니오| D{점 개수가 ndots 이상인가}
-  D -->|예| FIRST[이름 그대로 먼저 질의]
-  D -->|아니오| S[search 접미사를 하나씩 붙여 질의]
-  S --> R{답이 왔는가}
-  R -->|예| DONE[해석 완료]
-  R -->|모두 NXDOMAIN| ABS
-  FIRST --> R2{답이 왔는가}
-  R2 -->|예| DONE
-  R2 -->|NXDOMAIN, glibc| S2[search 접미사를 이어서 질의]
-  R2 -->|NXDOMAIN, musl| FAIL[해석 실패]
-  S2 -->|답이 오면| DONE
-  S2 -->|모두 NXDOMAIN| FAIL
-```
+<FlowSteps
+  label="resolver의 search 목록 알고리즘"
+  steps={[
+    { title: "이름 입력" },
+    {
+      title: "끝에 점이 있는가",
+      branches: [
+        { label: "예", result: "이름 그대로 질의" },
+        { label: "아니오" },
+      ],
+    },
+    {
+      title: "점 개수가 ndots 이상인가",
+      branches: [{ label: "예", goto: "first" }, { label: "아니오" }],
+    },
+    { title: "search 접미사를 하나씩 붙여 질의" },
+    {
+      title: "답이 왔는가",
+      branches: [
+        { label: "예", result: "해석 완료", tone: "accent" },
+        { label: "모두 NXDOMAIN", result: "이름 그대로 질의" },
+      ],
+    },
+    { id: "first", title: "이름 그대로 먼저 질의" },
+    {
+      title: "답이 왔는가",
+      branches: [
+        { label: "예", result: "해석 완료", tone: "accent" },
+        { label: "NXDOMAIN, musl", result: "해석 실패", tone: "danger" },
+        { label: "NXDOMAIN, glibc" },
+      ],
+    },
+    {
+      title: "search 접미사를 이어서 질의",
+      kind: "step",
+      branches: [
+        { label: "답이 오면", result: "해석 완료", tone: "accent" },
+        { label: "모두 NXDOMAIN", result: "해석 실패", tone: "danger" },
+      ],
+    },
+  ]}
+/>
 
 점이 `ndots`개 이상이라 이름 그대로 먼저 질의했는데 NXDOMAIN이 오면 그다음은 C 라이브러리마다 다르다. glibc는 search 목록을 이어서 시도하고, Alpine 이미지가 쓰는 musl은 더 시도하지 않고 바로 실패를 돌려준다(끝에 점이 있는 이름은 둘 다 search 목록을 쓰지 않는다).
 
@@ -161,22 +196,32 @@ Pod IP를 대시로 적은 레코드(`1-2-3-4.ns.pod.cluster.local`)는 `pods` �
 
 외부 호출이 가끔 정확히 5초씩 늦는 증상은 DNS에서 가장 유명한 패턴이다. 원인은 resolver가 A와 AAAA를 같은 소켓, 같은 출발지 포트로 거의 동시에 보내는 데 있다. 두 패킷이 같은 5-tuple(출발지 IP와 포트, 목적지 IP와 포트, 프로토콜)을 갖고, 둘 다 conntrack 엔트리가 아직 없는 상태에서 DNAT를 받으면 엔트리 삽입 경합이 생길 수 있다. 이때 한쪽 패킷이 버려진다. 이 메커니즘은 커뮤니티 분석과 원문 정리에 기반하며, 커널과 kube-proxy 버전에 따라 발생 정도가 다르다.
 
-```mermaid
-sequenceDiagram
-  participant R as Pod resolver
-  participant N as 노드 netfilter
-  participant C as CoreDNS
-  R->>N: A 질의 (src port X)
-  R->>N: AAAA 질의 (같은 src port X)
-  N->>C: A 질의 DNAT 완료
-  Note over N: 같은 튜플의 conntrack 엔트리 생성 경합
-  N--xC: AAAA 질의 drop
-  C-->>R: A 응답만 도착
-  Note over R: AAAA 응답 대기, timeout 5초
-  R->>N: AAAA 재전송
-  C-->>R: AAAA 응답
-  Note over R: 호출 하나가 5초 지연
-```
+<SequenceTimeline
+  label="A와 AAAA 질의의 conntrack 경합으로 생기는 5초 지연"
+  participants={[
+    { id: "R", label: "Pod resolver" },
+    { id: "N", label: "노드 netfilter" },
+    { id: "C", label: "CoreDNS" },
+  ]}
+  items={[
+    { from: "R", to: "N", text: "A 질의 (src port X)" },
+    { from: "R", to: "N", text: "AAAA 질의 (같은 src port X)" },
+    { from: "N", to: "C", text: "A 질의 DNAT 완료" },
+    { note: "같은 튜플의 conntrack 엔트리 생성 경합", over: "N" },
+    {
+      from: "N",
+      to: "C",
+      text: "AAAA 질의 drop",
+      lost: true,
+      tone: "danger",
+    },
+    { from: "C", to: "R", text: "A 응답만 도착", reply: true },
+    { note: "AAAA 응답 대기, timeout 5초", over: "R" },
+    { from: "R", to: "N", text: "AAAA 재전송" },
+    { from: "C", to: "R", text: "AAAA 응답", reply: true },
+    { note: "호출 하나가 5초 지연", over: "R", tone: "danger" },
+  ]}
+/>
 
 resolver의 기본 timeout이 5초이므로 지연이 5초 또는 5의 배수로 나타난다. 이 경합을 만드는 conntrack의 동작은 [NAT와 conntrack](/posts/cs/network/nat-conntrack/)에서 따로 다룬다. resolv.conf의 `single-request-reopen` 옵션(glibc 2.9 이상)은 A와 AAAA가 같은 포트로 오고 응답이 하나만 오면 소켓을 새로 열어 두 번째 질의를 보내게 해서 이 증상을 줄인다. kind 같은 소규모 환경에서는 트래픽 규모와 커널 버전 때문에 경합을 재현하기 어렵다.
 
