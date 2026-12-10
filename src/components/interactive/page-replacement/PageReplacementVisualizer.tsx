@@ -17,7 +17,7 @@ import {
   type Simulation,
 } from "./pageReplacementModel";
 import { ReferenceTimeline, SimulationPanel } from "./PageReplacementViews";
-import { useStepPlayer } from "./useStepPlayer";
+import { useStepPlayer } from "../useStepPlayer";
 
 const DEFAULT_FRAMES = 3;
 /** In compare mode the second panel uses one more frame. */
