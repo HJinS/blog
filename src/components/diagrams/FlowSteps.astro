@@ -2,12 +2,14 @@
 /**
  * Static step-and-branch flow chart (no client JS). Steps run top to bottom;
  * a decision continues down with one branch and shows the others as exits on
- * the right (below on narrow screens). See NOTE.md for usage.
+ * the right (below on narrow screens). A split shows lanes side by side that
+ * join into the next step (stacked like a tree on narrow screens). See
+ * NOTE.md for usage.
  */
-import { resolveFlow, type FlowStep, type FlowTone } from "./flowModel";
+import { resolveFlow, type FlowItem, type FlowTone } from "./flowModel";
 
 type Props = {
-  steps: readonly FlowStep[];
+  steps: readonly FlowItem[];
   /** Short text under the chart. */
   caption?: string;
   /** Accessible name of the chart when there is no caption. */
@@ -46,63 +48,149 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
 >
   <ol class="m-0 list-none p-0">
     {
-      resolved.map(step => (
-        <li class="grid gap-x-4 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
-          <div
-            class={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 ${cardTone(step.kind, step.tone)}`}
+      resolved.map(step =>
+        step.kind === "split" ? (
+          <li
+            class="split"
+            style={`--lanes: ${step.lanes.length}`}
+            data-incoming={step.incoming ? "" : undefined}
+            data-merges={step.merges ? "" : undefined}
           >
-            <span
-              class={step.kind === "decision" ? "badge decision" : "badge"}
-              aria-hidden="true"
-            >
-              <span>{step.number}</span>
-            </span>
-            <div class="min-w-0 pt-px">
-              <p class="text-sm leading-snug font-semibold break-keep">
-                <span class="sr-only">
-                  {step.number}단계{step.kind === "decision" ? " 판단" : ""}:
-                </span>
-                {step.title}
-              </p>
-              {step.detail && (
-                <p class="text-muted-foreground mt-0.5 text-xs leading-snug break-keep">
-                  {step.detail}
-                </p>
-              )}
-            </div>
-          </div>
-          {step.exits.length > 0 && (
-            <ul class="exits m-0 flex list-none flex-col justify-center gap-1.5 p-0">
-              {step.exits.map(exit => (
-                <li class="exit flex min-w-0 items-center gap-1.5 text-xs">
-                  <span class="text-muted-foreground shrink-0">
-                    {exit.label}
-                  </span>
-                  <span class="text-muted-foreground" aria-hidden="true">
-                    →
-                  </span>
-                  <span
-                    class={`min-w-0 rounded border px-1.5 py-0.5 break-keep ${CHIP_TONE[exit.tone]} ${exit.result ? "font-semibold" : ""}`}
-                  >
-                    {exit.result ??
-                      `${exit.target?.number}단계로 (${exit.target?.title})`}
-                  </span>
-                </li>
+            <div class="lanes">
+              {step.incoming && <span class="fork" aria-hidden="true" />}
+              {step.lanes.map((lane, laneIndex) => (
+                <div class="lane">
+                  <span class="rail" aria-hidden="true" />
+                  <div class="lane-in">
+                    <span class="line" aria-hidden="true" />
+                    <span class="sr-only">갈래 {laneIndex + 1}</span>
+                    {(lane.label || lane.steps[0].via) && (
+                      <span
+                        class={`lane-label text-xs ${lane.label ? `rounded border px-1.5 py-0.5 ${CHIP_TONE[lane.tone]}` : "text-muted-foreground"}`}
+                      >
+                        {lane.label ?? lane.steps[0].via}
+                      </span>
+                    )}
+                    {lane.label && lane.steps[0].via && (
+                      <span class="text-muted-foreground text-xs">
+                        {lane.steps[0].via}
+                      </span>
+                    )}
+                  </div>
+                  <ol class="m-0 list-none p-0">
+                    {lane.steps.map((laneStep, stepIndex) => (
+                      <li>
+                        {stepIndex > 0 && (
+                          <div class="connector">
+                            <span class="line" aria-hidden="true" />
+                            {laneStep.via && (
+                              <span class="text-muted-foreground text-xs">
+                                {laneStep.via}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        <div
+                          class={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 ${CARD_TONE[laneStep.tone]}`}
+                        >
+                          <span class="badge lane-badge" aria-hidden="true" />
+                          <div class="min-w-0 pt-px">
+                            <p class="text-sm leading-snug font-semibold break-keep">
+                              {laneStep.title}
+                            </p>
+                            {laneStep.detail && (
+                              <p class="text-muted-foreground mt-0.5 text-xs leading-snug break-keep">
+                                {laneStep.detail}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                  {step.merges && <span class="lane-out" aria-hidden="true" />}
+                </div>
               ))}
-            </ul>
-          )}
-          {step.continues && (
-            <div class="connector col-start-1">
-              <span class="line" aria-hidden="true" />
-              {step.continueLabel && (
-                <span class="text-muted-foreground text-xs">
-                  {step.continueLabel}
-                </span>
-              )}
+              {step.merges && <span class="join" aria-hidden="true" />}
             </div>
-          )}
-        </li>
-      ))
+            {step.merges && (
+              <div class="connector">
+                <span class="line" aria-hidden="true" />
+                <span class="sr-only">갈래가 합쳐짐</span>
+              </div>
+            )}
+          </li>
+        ) : (
+          <li class="grid gap-x-4 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
+            <div
+              class={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 ${cardTone(step.kind, step.tone)}`}
+            >
+              <span
+                class={step.kind === "decision" ? "badge decision" : "badge"}
+                aria-hidden="true"
+              >
+                <span>{step.number}</span>
+              </span>
+              <div class="min-w-0 pt-px">
+                <p class="text-sm leading-snug font-semibold break-keep">
+                  <span class="sr-only">
+                    {step.number}단계{step.kind === "decision" ? " 판단" : ""}:
+                  </span>
+                  {step.title}
+                </p>
+                {step.detail && (
+                  <p class="text-muted-foreground mt-0.5 text-xs leading-snug break-keep">
+                    {step.detail}
+                  </p>
+                )}
+              </div>
+            </div>
+            {(step.exits.length > 0 || step.inputs.length > 0) && (
+              <ul class="exits m-0 flex list-none flex-col justify-center gap-1.5 p-0">
+                {step.inputs.map(input => (
+                  <li class="exit input flex min-w-0 items-center gap-1.5 text-xs">
+                    <span class="text-muted-foreground shrink-0">
+                      <span class="sr-only">입력:</span>
+                      <span aria-hidden="true">←</span>
+                    </span>
+                    <span
+                      class={`min-w-0 rounded border px-1.5 py-0.5 break-keep ${CHIP_TONE.default}`}
+                    >
+                      {input}
+                    </span>
+                  </li>
+                ))}
+                {step.exits.map(exit => (
+                  <li class="exit flex min-w-0 items-center gap-1.5 text-xs">
+                    <span class="text-muted-foreground shrink-0">
+                      {exit.label}
+                    </span>
+                    <span class="text-muted-foreground" aria-hidden="true">
+                      →
+                    </span>
+                    <span
+                      class={`min-w-0 rounded border px-1.5 py-0.5 break-keep ${CHIP_TONE[exit.tone]} ${exit.result ? "font-semibold" : ""}`}
+                    >
+                      {exit.result ??
+                        `${exit.target?.number}단계로 (${exit.target?.title})`}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {step.continues && (
+              <div class="connector col-start-1">
+                <span class="line" aria-hidden="true" />
+                {step.continueLabel && (
+                  <span class="text-muted-foreground text-xs">
+                    {step.continueLabel}
+                  </span>
+                )}
+              </div>
+            )}
+          </li>
+        )
+      )
     }
   </ol>
   {
@@ -115,6 +203,12 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
 </figure>
 
 <style>
+  /* x of every vertical line: card padding plus half a badge. */
+  .flow {
+    --x: calc(0.75rem + 0.75rem - 0.5px);
+    --indent: 2.25rem;
+  }
+
   /* Step number: a circle for steps, a diamond for decisions. */
   .badge {
     position: relative;
@@ -156,7 +250,7 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
     align-items: center;
     gap: 0.5rem;
     height: 1.75rem;
-    padding-left: calc(0.75rem + 0.75rem - 0.5px);
+    padding-left: var(--x);
   }
 
   .connector .line {
@@ -176,6 +270,93 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
     content: "";
   }
 
+  /* The fork bar or rail takes over, so no arrowhead into it. */
+  li:has(+ .split[data-incoming]) > .connector .line::after {
+    display: none;
+  }
+
+  /* Lane steps have no number, only a dot. */
+  .lane-badge::before {
+    width: 0.4rem;
+    height: 0.4rem;
+    border-radius: 9999px;
+    background: var(--muted-foreground);
+    content: "";
+  }
+
+  /*
+   * Split, narrow screens: lanes stack like a tree. A rail runs down the
+   * line's x and a short tick leads into each lane.
+   */
+  .lane {
+    position: relative;
+    padding-bottom: 0.5rem;
+  }
+
+  .split:not([data-incoming], [data-merges]) .lane-in .line,
+  .split:not([data-incoming], [data-merges]) .rail,
+  .split:not([data-merges]) .lane-out,
+  .fork,
+  .join,
+  .lane-out {
+    display: none;
+  }
+
+  .split:is([data-incoming], [data-merges]) .lane {
+    padding-left: var(--indent);
+  }
+
+  .rail {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: var(--x);
+    border-left: 1px solid var(--muted-foreground);
+    opacity: 0.7;
+  }
+
+  .split:not([data-merges]) .lane:last-child .rail {
+    bottom: auto;
+    height: 0.9rem;
+  }
+
+  .split:not([data-incoming]) .lane:first-child .rail {
+    top: 0.9rem;
+  }
+
+  .lane-in {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.5rem;
+    min-height: 1.8rem;
+    padding-bottom: 0.3rem;
+  }
+
+  .split:not([data-incoming]) .lane-in:not(:has(.lane-label)) {
+    min-height: 0;
+    padding: 0;
+  }
+
+  .lane-in .line {
+    position: absolute;
+    top: 0.9rem;
+    left: var(--x);
+    width: calc(var(--indent) - var(--x) - 0.3rem);
+    border-top: 1px solid var(--muted-foreground);
+    opacity: 0.7;
+  }
+
+  .split[data-incoming] .lane-in .line::after {
+    position: absolute;
+    top: -4.5px;
+    right: 0;
+    border: 4px solid transparent;
+    border-right: 0;
+    border-left: 6px solid var(--muted-foreground);
+    content: "";
+  }
+
   /* Exits sit under the card on narrow screens, indented like a branch. */
   .exits {
     margin-top: 0.375rem;
@@ -188,7 +369,29 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
     content: "↳";
   }
 
+  /* An input already shows its own arrow. */
+  .input::before {
+    display: none;
+  }
+
+  /* Lanes with nothing to connect them get a divider instead. */
+  .split:not([data-incoming], [data-merges]) .lane + .lane {
+    margin-top: 0.5rem;
+    padding-top: 0.75rem;
+    border-top: 1px dashed var(--border);
+  }
+
   @media (min-width: 640px) {
+    .input::before {
+      display: block;
+    }
+
+    .split:not([data-incoming], [data-merges]) .lane + .lane {
+      margin-top: 0;
+      padding-top: 0;
+      border-top: 0;
+    }
+
     .exits {
       margin-top: 0;
       padding-left: 0;
@@ -199,6 +402,95 @@ function cardTone(kind: "step" | "decision", tone: FlowTone): string {
       width: 1rem;
       border-top: 1px dashed var(--muted-foreground);
       content: "";
+    }
+
+    /*
+     * Split, wide screens: lanes side by side. A bar joins the lines at the
+     * top (fork) and bottom (join); lane i starts at i / lanes of the width,
+     * so both bars run from the first lane's line to the last lane's line.
+     */
+    .lanes {
+      position: relative;
+      display: grid;
+      grid-template-columns: repeat(var(--lanes), minmax(0, 1fr));
+    }
+
+    .split:is([data-incoming], [data-merges]) .lane,
+    .lane {
+      display: flex;
+      flex-direction: column;
+      padding: 0 0.75rem 0 0;
+    }
+
+    .lane:last-child {
+      padding-right: 0;
+    }
+
+    .rail {
+      display: none;
+    }
+
+    .fork,
+    .join {
+      position: absolute;
+      left: var(--x);
+      display: block;
+      width: calc((var(--lanes) - 1) / var(--lanes) * 100%);
+      border-top: 1px solid var(--muted-foreground);
+      opacity: 0.7;
+    }
+
+    .fork {
+      top: 0;
+    }
+
+    .join {
+      bottom: 0;
+    }
+
+    .lane-in {
+      position: relative;
+      padding: 0.25rem 0 0.35rem calc(var(--x) + 0.6rem);
+      min-height: 1.9rem;
+    }
+
+    .split:not([data-incoming]) .lane-in .line {
+      display: none;
+    }
+
+    .lane-in .line {
+      top: 0;
+      bottom: 0;
+      width: auto;
+      border-top: 0;
+      border-left: 1px solid var(--muted-foreground);
+    }
+
+    .split[data-incoming] .lane-in .line::after {
+      top: auto;
+      right: auto;
+      bottom: 0;
+      left: -4.5px;
+      border: 4px solid transparent;
+      border-top: 6px solid var(--muted-foreground);
+      border-bottom: 0;
+    }
+
+    .split[data-merges] .lane-out {
+      display: block;
+      flex-grow: 1;
+      min-height: 0.75rem;
+      margin-left: var(--x);
+      border-left: 1px solid var(--muted-foreground);
+      opacity: 0.7;
+    }
+
+    .lane {
+      padding-bottom: 0;
+    }
+
+    .split:not([data-incoming], [data-merges]) .lanes {
+      gap: 0;
     }
   }
 </style>
