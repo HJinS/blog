@@ -83,18 +83,15 @@ GitHub Pages는 정적 디렉토리(`.../index.html`) 구조로 서빙하므로 
 
 ---
 
-## 6. 넓은 화면 레이아웃과 인터랙티브 컴포넌트
+## 6. 인터랙티브 컴포넌트
 
-시각화처럼 화면을 넓게 써야 하는 글은 frontmatter에 `postLayout: wide`를 추가합니다. (생략하면 `default`이며 기존 글과 똑같이 렌더링됩니다.) `layout`이라는 이름은 Astro가 레이아웃 파일 경로용으로 예약해 두어서 쓰면 빌드가 깨집니다.
-
-- `wide`이면 본문 폭 제한(`max-w-app`, prose 폭)이 풀리고 헤더, Go back, 본문, 푸터가 함께 `max-w-5xl`(1024px) 컨테이너로 넓어져 좌우 끝이 맞춰지며, 왼쪽 카테고리 사이드바가 숨겨집니다. 폭은 `src/styles/global.css`의 `max-w-app-wide` 한 곳에서만 정의합니다. 제목, 날짜, 카테고리, 공유, 이전글/다음글은 그대로입니다.
+모든 글은 같은 본문 폭(`max-w-app`, 768px)으로 렌더링됩니다. 글마다 폭을 바꾸는 설정은 없으므로, 위젯과 도표는 이 폭(카드 안쪽은 약 694px)에 맞춰 만들고 375px 화면에서는 카드 안에서 줄바꿈하거나 가로 스크롤되게 합니다.
 - 인터랙티브 컴포넌트는 Preact(`@astrojs/preact`)로 `src/components/interactive/` 아래에 만듭니다. 색은 블로그 토큰(`bg-background`, `text-foreground`, `text-accent`, `bg-muted`, `border-border` 등)을 써야 라이트·다크 테마를 따라갑니다. 루트 요소에 `not-prose`를 붙여 본문 타이포그래피 스타일이 섞이지 않게 하고, 검색 색인에서 빼려면 `data-pagefind-ignore`를 붙입니다.
 - MDX 본문에서는 frontmatter 아래에서 import하고, 화면에 보일 때 JS를 받도록 `client:visible`을 붙입니다. `client:` 지시자가 없으면 정적 HTML만 나오고 동작하지 않습니다.
 
 ```mdx
 ---
 title: "..."
-postLayout: wide
 ---
 
 import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer";
@@ -122,13 +119,14 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 1. `k8s-board/<시나리오>/`에 순수 함수 엔진을 만듭니다. 입력을 받아 `BoardScenario`(`boardModel.ts`), 곧 단계별 스냅샷 목록을 돌려줍니다. 스냅샷은 `Frame`(`label`, `summary`, `nodes`, `pods`, `facts`, `events`) 배열을 `buildScenario(frames)`에 넘겨 만들고, 이 함수가 이전 단계와 달라진 Pod를 표시합니다. 첫 프레임이 초기 상태입니다.
 2. Pod는 `PlacedPod`(`nodeName`이 `null`이면 노드 없음), 노드는 `NodeSpec`이나 Filter 필드(taint, label, cordon)를 더한 `ClusterNode`입니다. 배치가 필요하면 `scheduling.ts`의 `pickNode`(기본 스케줄러의 Filter와 LeastAllocated 점수)를 씁니다. `intOrPercent.ts`는 `25%`, `1` 같은 값의 파싱과 올림/내림을 맡습니다.
 3. 컨트롤 UI는 `src/components/interactive/controls.tsx`(위젯 공통)의 `WidgetFrame`, `ChoiceButtons`, `SelectField`, `TextField`, `CheckboxField`로 만들고, 엔진 결과를 `<ClusterBoard scenario={...} label="..." legend={...} />`에 넘깁니다. 보드는 그리기만 하며, 시나리오 객체가 바뀌면 처음 단계로 돌아갑니다.
-4. 엔진 옆에 `*.test.ts`를 두고 글의 예시 값으로 테스트합니다. 노드 3~4개를 나란히 놓으므로 글에는 `postLayout: wide`를 씁니다.
+4. 엔진 옆에 `*.test.ts`를 두고 글의 예시 값으로 테스트합니다. 노드 3~4개는 본문 폭에 나란히 들어가고, 좁은 화면에서는 노드가 줄바꿈됩니다. 노드의 taint와 label은 `/`, `:`, `=` 뒤에서 줄바꿈됩니다.
+
 ### 타임라인에 시나리오 추가
 
 1. `timeline/<시나리오>/`에 순수 함수 엔진을 만들어 `TimelineScenario`(`timelineModel.ts`)를 돌려줍니다. 엔진은 행(`Lane`: `label`, 상태 구간 `segments`, 순간 이벤트 `events`), 위험 구간(`dangers`), 결과 요약(`facts`), 가로 배율(`pixelsPerSecond`)을 `buildTimeline(...)`에 넘깁니다. 이 함수가 축 밖을 잘라 내고 커서가 멈출 시각(`stops`: 0, 모든 이벤트와 구간 경계, 끝)을 계산합니다.
 2. 상태 구간은 `segmentsFromChanges([{ time, label, tone }, ...], Infinity)`처럼 "이 시각부터 이 상태" 목록으로 만들거나, `statesAt(경계 시각들, t => 상태)`로 시각별 상태를 계산해 만듭니다. `tone`은 `neutral`, `active`, `ok`, `warn`, `error`이고 라이트·다크 색은 `TimelineViews.tsx`가 정합니다. 위험 구간은 `mergeIntervals`, `intersectIntervals`, `subtractIntervals`로 "트래픽이 가는 구간 - 응답하는 구간"처럼 계산하면 편합니다.
 3. 위젯은 `controls.tsx`로 입력을 받고 엔진 결과를 `<Timeline scenario={...} label="..." />`에 넘깁니다. 타임라인은 그리기만 하며, 시나리오가 바뀌어도 커서는 보던 시각 근처에 머뭅니다. 처음/이전/다음/끝/자동 재생, 화살표 키와 Home/End, 시간축 클릭으로 커서를 옮기고, 커서 시각의 행별 상태를 글로 보여 줍니다.
-4. 시간축이 본문 폭보다 길면 위젯 칸 안에서만 가로 스크롤되므로 `postLayout: wide`는 필요 없습니다. 쿠버네티스 공통 시간 가정(EndpointSlice, kube-proxy 반영 지연, Lease 주기 등)은 `timeline/k8sTiming.ts`에 모아 둡니다.
+4. 시간축이 본문 폭보다 길면 위젯 칸 안에서만 가로 스크롤됩니다. 쿠버네티스 공통 시간 가정(EndpointSlice, kube-proxy 반영 지연, Lease 주기 등)은 `timeline/k8sTiming.ts`에 모아 둡니다.
 5. 엔진 옆에 `*.test.ts`를 두고 글의 예시 값과 경계 사례를 테스트합니다.
 
 ### 트랜잭션 스텝퍼에 시나리오 추가
@@ -139,24 +137,24 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 4. 엔진(`txEngine.ts`의 `runScenario`)이 문장을 한 단계씩 실행해 프레임 목록을 만들고, 뷰는 그리기만 합니다. 락을 기다리는 문장이 있으면 그 세션의 다음 문장은 대기열에 쌓였다가 락이 풀릴 때 이어서 실행됩니다. 교착 상태는 대기 그래프의 사이클로 찾고, 사이클을 마지막으로 만든 대기 쪽을 희생자로 롤백합니다. PostgreSQL에서 오류가 난 트랜잭션은 이후 문장을 실행하지 않고 COMMIT을 ROLLBACK으로 처리합니다.
 5. 동작 규칙: PostgreSQL은 READ COMMITTED(READ UNCOMMITTED도 같음)에서 문장마다 스냅샷을 잡고, 잠긴 행을 기다린 뒤 최신 버전으로 WHERE를 다시 확인합니다. REPEATABLE READ와 SERIALIZABLE은 첫 문장의 스냅샷을 끝까지 쓰고, 스냅샷 뒤에 다른 트랜잭션이 바꾼 행을 고치거나 잠그면 `could not serialize access due to concurrent update`로 실패합니다. SERIALIZABLE은 SIREAD 락과 rw 의존으로 위험 구조(pivot)를 찾습니다(`pgSsi.ts`). MySQL InnoDB는 일반 SELECT가 일관된 읽기(RU는 최신 버전, RC는 문장마다 read view, RR은 첫 일반 SELECT의 read view)이고, 잠금 읽기와 UPDATE, INSERT는 최신 커밋 버전을 읽고 레코드, 갭, 넥스트 키, 삽입 의도 락을 잡습니다(`innodbLocks.ts`). SERIALIZABLE은 일반 SELECT를 `FOR SHARE`로 바꿉니다.
 6. 이상 현상은 실행 기록에서 판정합니다(`anomalies.ts`). 커밋 전 버전을 읽으면 더티 리드, 같은 문장을 다시 읽어 값이 바뀌면 반복 불가능한 읽기, 행 집합이 바뀌면 팬텀, 앱이 읽은 값으로 계산한 쓰기가 다른 트랜잭션의 커밋된 변경을 덮으면 갱신 손실, 커밋된 두 트랜잭션이 서로 상대가 바꾼 행을 바뀌기 전 값으로 읽고 서로 다른 행을 쓰면 쓰기 스큐입니다.
-7. 엔진 테스트(`txEngine.test.ts`)에 글의 예시와 격리 수준별 결과를 추가합니다. 세션 열이 세 개여도 본문 폭에서 줄바꿈되므로 `postLayout: wide`는 필요 없습니다.
+7. 엔진 테스트(`txEngine.test.ts`)에 글의 예시와 격리 수준별 결과를 추가합니다. 세션 열이 세 개여도 본문 폭에서 줄바꿈됩니다.
 
 - `draft: true` 글은 dev 서버(`pnpm dev`)에서만 보이고 빌드에서는 빠집니다. 발행 전에 `http://localhost:4321/posts/<대분류>/<소분류>/<파일명>/`으로 열어 위젯을 확인할 수 있습니다.
 
 ---
 
-## 7. 도표: 정적 다이어그램 컴포넌트와 mermaid
+## 7. 도표: 정적 다이어그램 컴포넌트
 
-**새 도표는 `src/components/diagrams/`의 정적 Astro 컴포넌트로 그립니다.** (2026-12부터 원칙. mermaid는 컴포넌트로 옮기면 오히려 나빠지는 도표에만 남깁니다.) 클라이언트 JS가 없고, 데이터만 넘기면 됩니다. 데이터는 컴포넌트 옆의 순수 모델(`*Model.ts`)이 검증하므로 잘못된 id나 빈 목록은 빌드 때 오류가 납니다. 색은 사이트 토큰을 따라 라이트·다크가 바뀌고, 375px 화면에서도 페이지가 가로로 넘치지 않습니다(참여자가 많은 시퀀스만 카드 안에서 가로 스크롤). 라벨은 글의 문체대로 한국어로 쓰고, API 이름·상태 이름·명령어 같은 식별자는 원문 그대로 둡니다.
+**도표는 `src/components/diagrams/`의 정적 Astro 컴포넌트로 그립니다.** 클라이언트 JS가 없고, 데이터만 넘기면 됩니다. 데이터는 컴포넌트 옆의 순수 모델(`*Model.ts`)이 검증하므로 잘못된 id나 빈 목록은 빌드 때 오류가 납니다. 색은 사이트 토큰을 따라 라이트·다크가 바뀌고, 375px 화면에서도 페이지가 가로로 넘치지 않습니다(참여자가 많은 시퀀스만 카드 안에서 가로 스크롤). 라벨은 글의 문체대로 한국어로 쓰고, API 이름·상태 이름·명령어 같은 식별자는 원문 그대로 둡니다.
 
 어떤 컴포넌트를 쓸지는 도표가 무엇을 보여 주는지로 고릅니다.
 
-| 보여 줄 것 | 컴포넌트 | mermaid로 치면 |
-| --- | --- | --- |
-| 순서대로 진행하는 단계, 판단과 분기, 갈래가 나뉘었다 합쳐지는 흐름 | `FlowSteps` | `flowchart` |
-| 참여자 사이에 시간 순서로 오가는 메시지 | `SequenceTimeline` | `sequenceDiagram` |
-| 상태와 상태 사이의 전이 | `StateDiagram` | `stateDiagram-v2` |
-| 구성 요소와 그 묶음(클러스터, 노드, 계층)과 그 사이의 연결 | `BlockDiagram` | `graph` + `subgraph` |
+| 보여 줄 것 | 컴포넌트 |
+| --- | --- |
+| 순서대로 진행하는 단계, 판단과 분기, 갈래가 나뉘었다 합쳐지는 흐름 | `FlowSteps` |
+| 참여자 사이에 시간 순서로 오가는 메시지 | `SequenceTimeline` |
+| 상태와 상태 사이의 전이 | `StateDiagram` |
+| 구성 요소와 그 묶음(클러스터, 노드, 계층)과 그 사이의 연결 | `BlockDiagram` |
 
 - `FlowSteps.astro`: 위에서 아래로 가는 단계(번호가 붙음)와 판단.
   - `branches`가 2개 이상이면 판단(마름모)이 됩니다. 이어지는 가지 하나는 아래 연결선에, 나머지는 오른쪽(좁은 화면은 아래)에 결과(`result`)나 다른 단계로 이동(`goto`, 대상 단계의 `id`)으로 표시합니다. 가지가 하나뿐이면 판단이 아니라 연결선 라벨(이어지는 가지)이나 되돌아가는 화살표(`goto`)입니다. 판단 모양을 직접 정하려면 `kind: "decision"`을, 분기가 있어도 네모 단계로 두려면 `kind: "step"`을 줍니다.
@@ -167,8 +165,8 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
   - `outputs`: 경로를 벗어나지 않고 옆으로 나가는 호출(어드미션 단계가 부르는 웹훅 같은 것)을 점선 칩으로 보여 줍니다. 갈래나 출구가 아닙니다.
   - `{ split: [갈래, ...] }`: 갈래 2개 이상을 나란히(좁은 화면은 나무 모양으로) 놓습니다. 갈래는 `{ label?, tone?, steps: [{ title, detail?, tone?, via? }] }`이고, `via`는 그 단계로 들어가는 선의 라벨입니다. 갈래 단계에는 번호가 없습니다. split 다음에 단계가 있으면 갈래가 그 단계로 합쳐지고, 없으면 각자 끝납니다. 첫 항목이 split이면 들어오는 선 없이 시작합니다(독립된 두 흐름 비교). split 두 개를 연달아 둘 수는 없습니다.
   - `tone`: `default`, `accent`, `danger`, `muted`. 사용 예: `serviceaccount-projected-token.mdx` 4절, `fork-copy-on-write.mdx`(갈래 합류), `failure-detectors.mdx` 1절(갈래 4개), `hash-mac-hmac.mdx`(입력), `apiserver-request-flow.mdx` 1절(실패 출구), 4절(`outputs`), `controller-informer-workqueue.mdx` 개요(순환), `deployment-rolling-update.mdx` 5절(`end`), `cluster-dns-ndots-coredns.mdx` 2절(끝이 여러 개인 그래프)
-- `SequenceTimeline.astro`: 참여자(열)와 시간 순서 메시지(행). 메시지는 `{ from, to, text, reply?, lost?, tone? }`(`from`과 `to`가 같으면 자기 호출, 마지막 열이면 왼쪽으로 돎, `lost: true`는 도달하지 못한 메시지로 화살촉 대신 ×를 그림, mermaid의 `--x`), 메모는 `{ note, over, tone? }`(`over`는 참여자 1명 또는 `[시작, 끝]`, 기본 `accent`)입니다. `{ frame: "alt" | "opt" | "loop" | "par", sections: [{ label, items }] }`는 mermaid의 `alt`/`else` 같은 구간 상자이고 안에는 메시지와 메모만 넣습니다(중첩 불가). 메시지 번호는 구간을 지나도 이어집니다. 열 최소 폭은 빌드 때 글자 수로 정합니다(`sequenceWidth.ts`: 참여자 이름은 단어가 꺾이지 않게, 메시지는 세 줄, 자기 호출은 열 안에서 세 줄 기준, 6.5~11rem이고 메시지 때문에는 8.5rem까지만 넓힘). 다 들어가면 카드 폭을 채우고, 안 들어가면 카드 안에서 가로로 스크롤되며 더 있는 쪽 가장자리에 페이드가 생깁니다(스크롤 연동 CSS 애니메이션, 미지원 브라우저는 스크롤바만). 참여자 5명이면 본문 폭에 들어가고, 6명 이상이 데스크톱에서 스크롤 없이 보여야 하면 글에 `postLayout: wide`를 씁니다(`kubernetes-architecture-overview.mdx` 6절, 7명). 사용 예: `two-phase-commit.mdx` 2절, `symmetric-cipher-modes-aead.mdx`(alt), `kafka-architecture-fundamentals.mdx`(alt 3갈래), `cluster-dns-ndots-coredns.mdx` 4절(`lost`)
-- `StateDiagram.astro`: 상태마다 카드 하나에 그 상태에서 나가는 전이(대상 상태와 조건)를 나열합니다. `states: [{ id, label?, detail?, tone? }]`, `transitions: [{ from, to, label? }]`이고, `"[*]"`는 `from`이면 시작, `to`면 종료입니다(mermaid와 같음). 사용 예: `raft-consensus.mdx`, `nat-conntrack.mdx`(시작 상태 2개)
+- `SequenceTimeline.astro`: 참여자(열)와 시간 순서 메시지(행). 메시지는 `{ from, to, text, reply?, lost?, tone? }`(`from`과 `to`가 같으면 자기 호출, 마지막 열이면 왼쪽으로 돎, `lost: true`는 도달하지 못한 메시지로 화살촉 대신 ×를 그림), 메모는 `{ note, over, tone? }`(`over`는 참여자 1명 또는 `[시작, 끝]`, 기본 `accent`)입니다. `{ frame: "alt" | "opt" | "loop" | "par", sections: [{ label, items }] }`는 조건별 갈래(`alt`), 선택(`opt`), 반복(`loop`), 병렬(`par`) 구간 상자이고 안에는 메시지와 메모만 넣습니다(중첩 불가). 메시지 번호는 구간을 지나도 이어집니다. 열 최소 폭은 빌드 때 글자 수로 정합니다(`sequenceWidth.ts`). 참여자 이름은 단어 단위로, 단어 안에서는 하이픈 뒤에서만 줄바꿈합니다(`kube-apiserver` -> `kube-` / `apiserver`). 메시지와 메모 라벨은 공백과 `/` 뒤에서만 줄바꿈하고 하이픈(`web-a`, `->`)에서는 꺾지 않으며, 번호 배지는 첫 단어와 같은 줄에 둡니다. 열 폭은 6.5~11rem이 기본이고, 라벨 때문에는 8.5rem과 "본문 폭(약 43rem) / 참여자 수" 중 작은 값까지만 넓힙니다. 그보다 긴 라벨은 줄을 더 씁니다. 그래서 참여자 7명까지는 데스크톱 본문 폭에서 가로 스크롤 없이 들어갑니다(7명이면 열이 6rem까지 좁아지고, 6.5rem보다 좁은 열에서는 라벨 좌우 여백을 줄이고 자기 호출 라벨이 옆 열 쪽으로 1.6열까지 뻗음). 끊을 수 없는 이름 조각이 그 폭에 안 들어가면 카드 안에서 가로로 스크롤되고, 더 있는 쪽 가장자리에 페이드가 생깁니다(스크롤 연동 CSS 애니메이션, 미지원 브라우저는 스크롤바만). 375px 화면에서는 참여자 3명 이상이면 대개 카드 안에서 스크롤됩니다. 사용 예: `two-phase-commit.mdx` 2절, `symmetric-cipher-modes-aead.mdx`(alt), `kafka-architecture-fundamentals.mdx`(alt 3갈래), `cluster-dns-ndots-coredns.mdx` 4절(`lost`)
+- `StateDiagram.astro`: 상태마다 카드 하나에 그 상태에서 나가는 전이(대상 상태와 조건)를 나열합니다. `states: [{ id, label?, detail?, tone? }]`, `transitions: [{ from, to, label? }]`이고, `"[*]"`는 `from`이면 시작, `to`면 종료입니다. 사용 예: `raft-consensus.mdx`, `nat-conntrack.mdx`(시작 상태 2개)
 - `BlockDiagram.astro`: 위에서 아래로 쌓는 구조도. `items`에 넣는 항목은 네 가지입니다. 상자 `{ title, tag?, detail?, lines?, tone? }`, 묶음 `{ group, detail?, tone?, items }`(안에 다시 항목을 넣음), 가로 줄 `{ row: [상자나 묶음, ...] }`(좁은 화면에서 줄바꿈), 화살표 `{ link, detail?, dashed?, direction? }`(`down` 기본, `up`, `both`)입니다. 화살표는 바로 위와 바로 아래 항목을 잇기 때문에 두 항목 사이에만 둘 수 있습니다(`link: ""`이면 라벨 없는 화살표). 이웃이 아닌 상자끼리의 연결(같은 줄의 옆 상자, 다른 묶음의 상자)은 상자에 `id`를 주고 `connections={[{ from, to, label?, dashed? }]}`로 적습니다. 선을 긋는 대신 출발 상자에 `→ 대상`, 도착 상자에 `← 출발`을 라벨과 함께 표시합니다. 없는 id, 중복 id, 자기 자신으로의 연결은 빌드 오류입니다. 사용 예: `kafka-architecture-fundamentals.mdx` 3절, `deployment-rolling-update.mdx` 1절, `external-traffic-policy-source-ip.mdx` 1절(`connections`)
 - 공통 props: `label`(캡션이 없을 때 스크린 리더용 이름), `caption`(도표 아래 짧은 설명).
 
@@ -243,8 +241,6 @@ import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
   connections={[{ from: "n2", to: "n1", label: "다른 노드로 전달", dashed: true }]}
 />
 ```
-
-**mermaid 코드 블록**도 계속 동작합니다. `src/utils/remarkMermaid.ts`가 블록을 자리표시자로 바꾸고, `src/scripts/mermaid.ts`가 도표가 있는 글에서만 mermaid(npm 패키지)를 불러와 그립니다. 색은 `src/utils/mermaidTheme.ts`가 사이트 색 토큰에서 만들고, 라이트·다크 전환 때 다시 그립니다. 카드 테두리와 가로 스크롤은 `src/styles/diagrams.css`에 있습니다. 긴 라벨은 약 150px에서 줄바꿈되며, 줄을 직접 나누려면 `<br/>`을 씁니다. 판단(마름모) 노드는 강조색으로 칠해지므로 실제 분기에만 씁니다.
 
 ---
 

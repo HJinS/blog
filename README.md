@@ -10,7 +10,7 @@
 - [Preact](https://preactjs.com/) 아일랜드: 글 안에 넣는 인터랙티브 위젯(LRU 캐시, 페이지 교체, QoS, DNS ndots 등)
 - [Tailwind CSS](https://tailwindcss.com/) 4 + Typography: 스타일, 라이트·다크 테마
 - [KaTeX](https://katex.org/) (`remark-math`, `rehype-katex`): 수식
-- [Mermaid](https://mermaid.js.org/): 다이어그램 코드 블록
+- 도표: `src/components/diagrams/`의 정적 Astro 컴포넌트(흐름, 시퀀스, 상태, 구조도)
 - [Pagefind](https://pagefind.app/): 정적 검색
 - [Satori](https://github.com/vercel/satori) + [Sharp](https://sharp.pixelplumbing.com/): OG 이미지 생성
 - TypeScript, ESLint, Prettier, [Vitest](https://vitest.dev/)
@@ -31,13 +31,13 @@ pnpm dev            # http://localhost:4321
 | `pnpm preview`      | 빌드 결과 미리 보기                                                            |
 | `pnpm lint`         | ESLint 검사                                                                    |
 | `pnpm format:check` | Prettier 포맷 검사 (`pnpm format`으로 수정)                                    |
-| `pnpm test`         | Vitest 단위 테스트 (위젯 상태 모델)                                            |
+| `pnpm test`         | Vitest 단위 테스트 (위젯 상태 모델, 도표 모델)                                 |
 
 ## 글 작성
 
 - 글은 `src/content/posts/<대분류>/<소분류>/<파일명>.mdx`에 둡니다. 대분류는 지금 `cs`와 `dev`입니다.
 - frontmatter, 내부 링크, 경로 이동 시 리다이렉트, 새 카테고리 등록 같은 작성 규칙은 [NOTE.md](NOTE.md)를 보세요.
-- 인터랙티브 위젯은 `src/components/interactive/` 아래 Preact 컴포넌트로 만들고, 화면을 넓게 써야 하는 글은 frontmatter에 `postLayout: wide`를 넣습니다.
+- 인터랙티브 위젯은 `src/components/interactive/` 아래 Preact 컴포넌트로 만듭니다. 모든 글은 같은 본문 폭(768px)이므로 위젯과 도표는 그 폭에 맞춰 만듭니다.
 
 ## 배포
 

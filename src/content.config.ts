@@ -24,10 +24,6 @@ const posts = defineCollection({
       canonicalURL: z.string().optional(),
       hideEditPost: z.boolean().optional(),
       timezone: z.string().optional(),
-      // "wide" lifts the prose width limit and hides the category sidebar so
-      // interactive components can use the full screen width. Not named
-      // `layout`: Astro reserves that frontmatter key for a layout file path.
-      postLayout: z.enum(["default", "wide"]).default("default"),
     }),
 });
 

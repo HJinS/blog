@@ -2,7 +2,7 @@
  * Data model for <StateDiagram>: each state becomes a card that lists the
  * transitions leaving it, so a reader follows "from here, on this event, to
  * there" without tracing crossing arrows. "[*]" stands for start (as `from`)
- * and end (as `to`), as in mermaid.
+ * and end (as `to`).
  */
 
 export type StateTone = "default" | "accent" | "danger" | "muted";

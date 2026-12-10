@@ -15,7 +15,7 @@ import {
   type SequenceParticipant,
 } from "./sequenceModel";
 import SequenceRow from "./SequenceRow.astro";
-import { columnMinRem } from "./sequenceWidth";
+import { columnMinRem, headWords, isCompact } from "./sequenceWidth";
 
 type Props = {
   participants: readonly SequenceParticipant[];
@@ -35,6 +35,7 @@ const columnMin = columnMinRem(sequence);
 <figure
   class="sequence not-prose border-border bg-background text-foreground my-8 rounded-xl border p-3 sm:p-5"
   data-diagram="sequence"
+  data-compact={isCompact(columnMin) ? "" : undefined}
   data-pagefind-ignore
   aria-label={caption ? undefined : label}
   style={`--cols: ${participants.length}; --col-min: ${columnMin}rem`}
@@ -46,11 +47,16 @@ const columnMin = columnMinRem(sequence);
           {
             participants.map(participant => (
               <li class="border-border bg-muted/40 rounded-lg border px-2 py-2 text-center">
-                <span class="block text-sm leading-snug font-semibold break-keep">
-                  {participant.label.split(/\s+/).map((word, index) => (
+                <span class="block text-sm leading-snug font-semibold text-balance break-keep">
+                  {headWords(participant.label).map((pieces, index) => (
                     <>
                       {index > 0 && " "}
-                      <span class="whitespace-nowrap">{word}</span>
+                      {pieces.map((piece, pieceIndex) => (
+                        <>
+                          {pieceIndex > 0 && <wbr />}
+                          <span class="whitespace-nowrap">{piece}</span>
+                        </>
+                      ))}
                     </>
                   ))}
                 </span>

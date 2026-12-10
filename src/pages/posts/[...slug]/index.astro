@@ -53,10 +53,7 @@ const {
   modDatetime,
   timezone,
   hideEditPost,
-  postLayout,
 } = post.data;
-
-const isWide = postLayout === "wide";
 
 const categoryPath = getPostCategoryPath(post.filePath);
 
@@ -91,7 +88,6 @@ const ogImage = ogImageUrl
   canonicalURL={canonicalURL}
   pubDatetime={pubDatetime}
   modDatetime={modDatetime}
-  postLayout={postLayout}
 >
   <Header />
 
@@ -126,9 +122,7 @@ const ogImage = ogImageUrl
     <article
       id="article"
       class:list={[
-        "mt-8 w-full",
-        "app-prose",
-        isWide ? "max-w-none" : "max-w-app",
+        "app-prose max-w-app mt-8 w-full",
         "prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)",
       ]}
     >

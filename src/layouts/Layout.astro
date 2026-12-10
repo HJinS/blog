@@ -13,7 +13,6 @@ type Props = {
   canonicalURL?: string;
   ogType?: "website" | "article";
   noindex?: boolean;
-  wide?: boolean;
 };
 
 const { site } = config;
@@ -25,7 +24,6 @@ const {
   canonicalURL = new URL(Astro.url.pathname, Astro.site).href,
   ogType = "website",
   noindex = false,
-  wide = false,
 } = Astro.props;
 
 const socialImageURL = new URL(ogImage, Astro.site ?? Astro.url);
@@ -123,17 +121,11 @@ const rssHref = getAssetPath("rss.xml");
   </head>
   <body
     class="bg-background font-app text-foreground selection:bg-accent/75 selection:text-accent-foreground flex min-h-svh flex-col"
-    data-layout={wide ? "wide" : undefined}
   >
-    {!wide && <CategorySidebar />}
+    <CategorySidebar />
     <slot />
     <script>
       import "@/scripts/theme";
-    </script>
-
-    <!-- Mermaid diagrams: loads mermaid only on pages that have one -->
-    <script>
-      import "@/scripts/mermaid";
     </script>
   </body>
 </html>

@@ -4,10 +4,16 @@
  * --cols variable of the board for its percentages.
  */
 import type { ResolvedRow } from "./sequenceModel";
+import { labelTokens } from "./sequenceWidth";
+import LabelTokens from "./LabelTokens.astro";
 
 type Props = { row: ResolvedRow };
 
 const { row } = Astro.props;
+const tokens = labelTokens(row.text);
+// The number badge is glued to the first piece.
+const [lead, ...rest] = tokens;
+const leadText = lead && "piece" in lead ? lead.piece : "";
 ---
 
 {
@@ -19,7 +25,7 @@ const { row } = Astro.props;
     >
       <p class="note m-0 rounded-md border px-2 py-1.5 text-center text-xs leading-snug break-keep">
         <span class="sr-only">메모: </span>
-        {row.text}
+        <LabelTokens tokens={tokens} />
       </p>
     </li>
   ) : (
@@ -34,16 +40,19 @@ const { row } = Astro.props;
     >
       <p class="message m-0 text-xs leading-snug break-keep">
         <span class="label">
-          <span class="number" aria-hidden="true">
-            {row.number}
+          <span class="whitespace-nowrap">
+            <span class="number" aria-hidden="true">
+              {row.number}
+            </span>
+            <span class="sr-only">
+              {row.number}. {row.fromLabel}
+              {row.direction === "self" ? " 자체 처리" : ` → ${row.toLabel}`}
+              {row.reply ? " 응답" : ""}
+              {row.lost ? " (도달하지 못함)" : ""}:
+            </span>
+            {leadText}
           </span>
-          <span class="sr-only">
-            {row.number}. {row.fromLabel}
-            {row.direction === "self" ? " 자체 처리" : ` → ${row.toLabel}`}
-            {row.reply ? " 응답" : ""}
-            {row.lost ? " (도달하지 못함)" : ""}:
-          </span>
-          {row.text}
+          <LabelTokens tokens={rest} />
         </span>
       </p>
       <span class="arrow" aria-hidden="true" />
@@ -74,10 +83,21 @@ const { row } = Astro.props;
     width: calc(var(--span) / var(--cols) * 100%);
   }
 
+  /* Balanced lines keep a wrapped label from ending on one short word. */
+  .message,
+  .note {
+    text-wrap: balance;
+  }
+
   .message {
     padding-inline: 0.5rem;
     padding-bottom: 0.2rem;
     text-align: center;
+  }
+
+  /* Many participants in the text column: less padding, more text. */
+  :global([data-compact]) .message {
+    padding-inline: 0.25rem;
   }
 
   /* Covers a lifeline the label happens to sit on. */
@@ -179,6 +199,26 @@ const { row } = Astro.props;
       (var(--start) - 0.5) / var(--cols) * 100% + 0.5rem - 1.75rem
     );
     text-align: right;
+  }
+
+  /*
+   * Narrow columns: a self message may run 1.6 columns past its loop (it is
+   * the only thing on its row) instead of wrapping into a tall stack, but
+   * never past the edge of the board.
+   */
+  :global([data-compact]) .row[data-direction="self"] .message {
+    width: min(
+      1.6 / var(--cols) * 100% - 1.75rem,
+      (var(--cols) - var(--start) - 0.5) / var(--cols) * 100% - 1.75rem
+    );
+  }
+
+  :global([data-compact]) .row[data-loop="left"] .message {
+    --self-width: calc(1.6 / var(--cols) * 100% - 1.75rem);
+    width: var(--self-width);
+    margin-left: calc(
+      (var(--start) + 0.5) / var(--cols) * 100% - 1.75rem - var(--self-width)
+    );
   }
 
   .row[data-loop="left"] .arrow {

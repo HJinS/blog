@@ -2,7 +2,7 @@
  * Data model for <SequenceTimeline>: participants are columns and each item
  * is a row, either a message between two columns or a note over a range of
  * columns. A frame (alt, opt, loop, par) boxes a few rows into labelled
- * sections, like mermaid's alt/else. Positions are column indexes; the
+ * sections (alt/else and the like). Positions are column indexes; the
  * component turns them into percentages, so no layout runs in the browser.
  */
 
@@ -21,7 +21,7 @@ export type SequenceMessage = Readonly<{
   text: string;
   /** Dashed line, for responses. */
   reply?: boolean;
-  /** Never arrives: a cross instead of an arrowhead (mermaid's `-x`). */
+  /** Never arrives: a cross instead of an arrowhead. */
   lost?: boolean;
   tone?: SequenceTone;
 }>;
