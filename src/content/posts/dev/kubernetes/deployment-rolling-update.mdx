@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:19:00.000Z
+modDatetime: 2026-12-10T08:52:00.000Z
 title: Deployment 롤링 업데이트와 ReplicaSet, 롤백
 featured: false
 draft: false
@@ -11,7 +12,11 @@ tags:
   - replicaset
 description: Deployment가 ReplicaSet 두 개의 replicas를 맞바꾸며 버전을 교체하는 방식, maxSurge와 maxUnavailable 계산, 멈춘 롤아웃의 판정, 롤백의 실체를 따라간다.
 order: 14
+postLayout: wide
 ---
+
+import RollingUpdateBoard from "@/components/interactive/k8s-board/rolling-update/RollingUpdateBoard";
+
 
 ## 개요
 
@@ -105,6 +110,10 @@ t6    0       4       4    done, old RS kept at replicas 0
 ```
 
 옛 RS를 줄이는 양은 "전체 Pod 수 - 하한 - 새 RS의 아직 가용하지 않은 Pod 수"다. t2에서는 5 - 3 - 1 = 1이라 하나만 줄고, t4에서는 5 - 3 - 0 = 2라 둘이 준다. 각 단계의 합은 상한 5를 넘지 않고, 가용 Pod는 하한 3 아래로 내려가지 않는다. 단계 수와 숫자 순서는 Pod가 available이 되는 시점에 따라 달라진다.
+
+아래 보드는 같은 계산을 한 단계씩 보여 준다. replicas와 `maxSurge`, `maxUnavailable`(정수나 퍼센트)을 바꾸면 올림과 내림이 적용된 상한과 하한으로 다시 계산하고, "새 Pod가 Ready가 되지 않음"을 켜면 5절의 멈춘 롤아웃을 재현한다. 기본값은 위 표와 같은 replicas 4, 1, 1이다.
+
+<RollingUpdateBoard client:visible />
 
 변경 과정은 터미널 하나로 볼 수 있다.
 

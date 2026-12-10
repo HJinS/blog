@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:36:00.000Z
+modDatetime: 2026-12-10T08:52:00.000Z
 title: "PodDisruptionBudget과 Eviction API, drain이 안전한 이유와 멈추는 이유"
 featured: false
 draft: false
@@ -11,7 +12,11 @@ tags:
   - drain
 description: kubectl drain이 PodDisruptionBudget을 지키는 원리와 예산이 0에서 풀리지 않아 노드 업그레이드가 멈추는 원인을 동작 순서대로 정리한다.
 order: 28
+postLayout: wide
 ---
+
+import PdbDrainBoard from "@/components/interactive/k8s-board/pdb-drain/PdbDrainBoard";
+
 
 ## 개요
 
@@ -180,6 +185,10 @@ kubectl -n lab get pdb web -w -o custom-columns='ALLOWED:.status.disruptionsAllo
 ```
 
 watch 창에서 `ALLOWED`가 1에서 0으로 내려갔다가, 대체 Pod가 Ready가 된 뒤에 1로 돌아오는 것을 볼 수 있다. audit log에서는 0으로 내리는 UPDATE의 주체가 apiserver, 1로 되돌리는 UPDATE의 주체가 `disruption-controller` 서비스 계정으로 구분된다(원문 실습 기준).
+
+아래 보드는 위 실습(replicas 3, `minAvailable: 2`, 대체 Pod가 약 10초 뒤 Ready)을 시간 순서로 재생한다. PDB 필드와 값, Ready가 아닌 Pod 수, `unhealthyPodEvictionPolicy`, 대체 Pod가 갈 자리가 없는 경우를 바꾸면 6절에서 다루는 멈춤 경로도 볼 수 있다.
+
+<PdbDrainBoard client:visible />
 
 ## 6. drain이 멈추는 경로
 
