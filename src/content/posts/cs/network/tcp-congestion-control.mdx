@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T05:34:00.000Z
-modDatetime: 2026-12-10T11:01:00.000Z
+modDatetime: 2026-12-10T11:20:00.000Z
 title: TCP 혼잡 제어 - Slow Start, AIMD, CUBIC, BBR
 featured: false
 draft: false
@@ -91,6 +91,8 @@ on ACK(new data):
 on 3 dupACK: ssthresh = max(cwnd/2, 2*MSS); cwnd = ssthresh; retransmit
 on RTO:      ssthresh = max(cwnd/2, 2*MSS); cwnd = 1*MSS   // slow start 재시작
 ```
+
+위 표와 코드의 "3 dup ACK 뒤 cwnd = ssthresh"는 빠른 복구가 끝난 뒤의 값만 적은 단순화다. RFC 5681 3.2절의 빠른 복구는 재전송 직후 cwnd를 ssthresh + 3 SMSS로 부풀리고(수신자가 이미 받아 둔 세그먼트 3개만큼), 그 뒤 중복 ACK가 올 때마다 1 SMSS씩 늘려 그동안 새 데이터를 조금씩 보낸다. 재전송한 세그먼트를 확인하는 새 ACK가 오면 cwnd를 ssthresh로 되돌리고(deflate) 혼잡 회피를 이어 간다.
 
 ---
 
@@ -256,6 +258,7 @@ Linux는 기본적으로 한동안 쉰 연결의 cwnd를 줄인다(`tcp_slow_sta
 
 - [Jacobson, Congestion Avoidance and Control (SIGCOMM '88)](https://www.cs.princeton.edu/courses/archive/fall17/cos561/papers/TCP88.pdf)
 - [RFC 5681 - TCP Congestion Control](https://www.rfc-editor.org/rfc/rfc5681)
+- [RFC 5681 3.2절 - Fast Retransmit/Fast Recovery](https://www.rfc-editor.org/rfc/rfc5681#section-3.2)
 - [RFC 6928 - Increasing TCP's Initial Window](https://www.rfc-editor.org/rfc/rfc6928)
 - [RFC 9438 - CUBIC for Fast and Long-Distance Networks](https://www.rfc-editor.org/rfc/rfc9438)
 - [RFC 3649 - HighSpeed TCP for Large Congestion Windows](https://www.rfc-editor.org/rfc/rfc3649) (5절 표준 TCP 응답 함수 $w = 1.2/\sqrt{p}$)
