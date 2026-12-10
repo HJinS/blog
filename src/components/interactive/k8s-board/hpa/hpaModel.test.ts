@@ -88,6 +88,22 @@ describe("calculateReplicas", () => {
     expect(calc.reason).toBe("direction-flipped");
     expect(calc.desiredReplicas).toBe(8);
   });
+
+  test("with a target above 100% missing pods count as the target", () => {
+    const samples = [...pods(2, 50), ...pods(2, null)];
+    const calc = calculateReplicas(4, samples, 150, TOLERANCE);
+    expect(calc.assumedPercent).toBe(150);
+    // (2 x 50 + 2 x 150) / 400 = 100% -> ratio 0.67 -> ceil(4 x 0.67) = 3
+    expect(calc.adjustedUtilization).toBe(100);
+    expect(calc.desiredReplicas).toBe(3);
+  });
+
+  test("multiplies by Ready pods with metrics, not by replicas", () => {
+    // replicas is 5, but only 2 pods have metrics and none is missing
+    const calc = calculateReplicas(5, pods(2, 100), 50, TOLERANCE);
+    expect(calc.readyPodCount).toBe(2);
+    expect(calc.desiredReplicas).toBe(4);
+  });
 });
 
 describe("stabilize", () => {
