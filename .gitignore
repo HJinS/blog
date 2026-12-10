@@ -29,8 +29,6 @@ public/pagefind
 # pnpm
 .pnpm-store
 
-# docker compose
-compose.override.yaml
 .claude/
 # local plans
 .plans/
