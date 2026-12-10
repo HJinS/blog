@@ -1,10 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import {
-  defineConfig,
-  envField,
-  svgoOptimizer,
-} from "astro/config";
+import { defineConfig, envField, svgoOptimizer } from "astro/config";
 import tailwindcss from "@tailwindcss/vite";
 import mdx from "@astrojs/mdx";
 import preact from "@astrojs/preact";
@@ -78,15 +74,7 @@ const movedTags: Record<string, string[]> = {
   "cs/database": ["database"],
   "cs/network": ["http"],
   "dev/architecture": ["architecture", "ddd"],
-  "dev/auth": [
-    "apple",
-    "aws",
-    "jwt",
-    "kakao",
-    "oauth2",
-    "security",
-    "session",
-  ],
+  "dev/auth": ["apple", "aws", "jwt", "kakao", "oauth2", "security", "session"],
   "dev/backend": [
     "bug",
     "django",
@@ -165,9 +153,7 @@ function buildSitemapLastmodMap(siteUrl: string): Map<string, string> {
       if (Number.isNaN(date.getTime())) continue;
 
       const slugMatch = fm.match(/^slug:\s*(.+)$/m);
-      const fileSlug = path
-        .basename(file, path.extname(file))
-        .toLowerCase();
+      const fileSlug = path.basename(file, path.extname(file)).toLowerCase();
       const slug = (slugMatch?.[1]?.trim() || fileSlug).replace(
         /^["']|["']$/g,
         ""
@@ -195,10 +181,7 @@ function buildSitemapLastmodMap(siteUrl: string): Map<string, string> {
         updateMaxDate(`${baseUrl}/categories/${relDir[0]}/`, date);
       }
       if (relDir[0] && relDir[1]) {
-        updateMaxDate(
-          `${baseUrl}/categories/${relDir[0]}/${relDir[1]}/`,
-          date
-        );
+        updateMaxDate(`${baseUrl}/categories/${relDir[0]}/${relDir[1]}/`, date);
       }
     }
   }

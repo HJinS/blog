@@ -55,7 +55,6 @@ const rssHref = getAssetPath("rss.xml");
     <link rel="canonical" href={canonicalURL} />
     <meta name="generator" content={Astro.generator} />
 
-
     <!-- Primary meta -->
     <title>{title}</title>
     <meta name="title" content={title} />
@@ -134,7 +133,10 @@ const rssHref = getAssetPath("rss.xml");
     </script>
 
     <!-- Mermaid diagram support -->
-    <script defer src="https://cdn.jsdelivr.net/npm/mermaid@10.6.1/dist/mermaid.min.js"></script>
+    <script
+      defer
+      src="https://cdn.jsdelivr.net/npm/mermaid@10.6.1/dist/mermaid.min.js"
+    ></script>
     <script>
       declare const mermaid: any;
 

@@ -150,12 +150,7 @@ const techStack = [
               </ul>
               <ul class="flex flex-wrap gap-x-6 gap-y-3 ps-4">
                 {subs.map(({ sub, count }) => (
-                  <Category
-                    path={[group, sub]}
-                    label={sub}
-                    {count}
-                    size="sm"
-                  />
+                  <Category path={[group, sub]} label={sub} {count} size="sm" />
                 ))}
               </ul>
             </div>

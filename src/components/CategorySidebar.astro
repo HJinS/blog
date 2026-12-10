@@ -15,7 +15,9 @@ const tree = getCategoryTree(posts);
 // Only `/categories/<group>/<sub>` and `/posts/<group>/<sub>/<slug>` carry the
 // category in their URL, so only those highlight an entry.
 const currentPath = stripLocale(stripBase(Astro.url.pathname), locale);
-const [section, activeGroup, activeSub] = currentPath.split("/").filter(Boolean);
+const [section, activeGroup, activeSub] = currentPath
+  .split("/")
+  .filter(Boolean);
 const hasCategory = section === "categories" || section === "posts";
 
 const isGroupActive = (group: string) => hasCategory && group === activeGroup;
@@ -43,7 +45,9 @@ const linkClass =
           <li>
             <a
               href={getRelativeLocaleUrl(locale, `categories/${group}/`)}
-              aria-current={isGroupActive(group) && !activeSub ? "page" : undefined}
+              aria-current={
+                isGroupActive(group) && !activeSub ? "page" : undefined
+              }
               class:list={[
                 linkClass,
                 "font-medium",
@@ -54,7 +58,7 @@ const linkClass =
               <span class="opacity-60">({count})</span>
             </a>
             {subs.length > 0 && (
-              <ul class="border-border mt-1 ms-1 border-s ps-3">
+              <ul class="border-border ms-1 mt-1 border-s ps-3">
                 {subs.map(({ sub, count }) => (
                   <li>
                     <a
