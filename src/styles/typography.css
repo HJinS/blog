@@ -23,7 +23,10 @@
     ul,
     figcaption,
     table,
-    code {
+    code,
+    /* rehype-katex puts block math ($$) in a span.katex-display directly
+       under the article, so it would inherit the prose body gray instead. */
+    .katex-display {
       @apply text-foreground;
     }
 
