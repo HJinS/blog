@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T06:14:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "Raft 합의: 리더 선출, 로그 복제, 그리고 부분 네트워크 장애"
 featured: false
 draft: false
@@ -11,6 +12,8 @@ tags:
 description: Raft가 term과 과반 투표로 리더를 하나만 뽑고, 로그를 과반에 복제해 커밋하며, 고립된 노드가 클러스터를 흔들지 않게 PreVote와 CheckQuorum을 쓰는 이유를 예시로 이해한다.
 order: 5
 ---
+
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 
 ## 개요
 
@@ -65,15 +68,26 @@ Raft의 답은 term이다. term은 1, 2, 3처럼 단조 증가하는 번호로, 
 - 후보(candidate): 리더 소식이 끊겨 선거에 나선 노드다.
 - 리더(leader): 클라이언트 쓰기를 받아 로그에 넣고 팔로워에게 복제한다.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Follower
-    Follower --> Candidate: election timeout
-    Candidate --> Candidate: split vote, new term
-    Candidate --> Leader: majority votes
-    Candidate --> Follower: sees leader or higher term
-    Leader --> Follower: sees higher term
-```
+<StateDiagram
+  label="Raft 노드의 역할 전이"
+  states={[
+    { id: "Follower", detail: "팔로워" },
+    { id: "Candidate", detail: "후보" },
+    { id: "Leader", detail: "리더", tone: "accent" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "Follower" },
+    { from: "Follower", to: "Candidate", label: "선거 타임아웃" },
+    { from: "Candidate", to: "Candidate", label: "표가 갈림, 새 term" },
+    { from: "Candidate", to: "Leader", label: "과반 득표" },
+    {
+      from: "Candidate",
+      to: "Follower",
+      label: "리더를 발견하거나 더 큰 term을 봄",
+    },
+    { from: "Leader", to: "Follower", label: "더 큰 term을 봄" },
+  ]}
+/>
 
 term에 관한 규칙은 두 개뿐이다.
 

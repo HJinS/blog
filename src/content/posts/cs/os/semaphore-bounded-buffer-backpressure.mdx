@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:09:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: 세마포어로 만드는 bounded buffer와 배압
 featured: false
 draft: false
@@ -13,6 +14,9 @@ description: 세마포어 두 개와 뮤텍스 하나로 만드는 생산자-소
 order: 7
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+
 ## 개요
 
 [읽기-쓰기 락](/posts/cs/os/reader-writer-lock/)까지 락의 정책을 봤다. 이번에는 "자원이 몇 개 남았는가"를 세는 동기화 도구인 세마포어로 가장 흔한 구조를 만든다. 작업 큐, 커넥션 풀, 동시 요청 수 제한이 모두 같은 모양이다. [뮤텍스, 세마포어, 스핀락](/posts/cs/os/mutex-semaphore-spinlock/)에서 세마포어의 기본 동작을 봤고, [조건 변수와 모니터](/posts/cs/os/condition-variable-monitor/)에서 같은 bounded buffer를 조건 변수로 만들어 봤다. 이 글은 조건 변수 판을 반복하지 않고 세 가지에 집중한다.
@@ -21,12 +25,26 @@ order: 7
 - 버퍼가 유한하다는 사실이 왜 과부하를 상류로 알리는 장치(배압)가 되는가
 - 큐에 들어가는 것이 "일"이 아니라 "다시 볼 대상의 이름"이면 어떻게 중복을 합쳐 상한을 얻는가
 
-```mermaid
-flowchart LR
-    P[생산자] -->|P empty 후 넣기 후 V full| B[(유한 버퍼 N칸)]
-    B -->|P full 후 꺼내기 후 V empty| C[소비자]
-    C -. 느려지면 empty 고갈 .-> P
-```
+<FlowSteps
+  label="유한 버퍼와 두 세마포어"
+  steps={[
+    {
+      id: "producer",
+      title: "생산자",
+      branches: [{ label: "P(empty) 후 넣기 후 V(full)" }],
+    },
+    {
+      title: "유한 버퍼 N칸",
+      branches: [{ label: "P(full) 후 꺼내기 후 V(empty)" }],
+    },
+    {
+      title: "소비자",
+      branches: [
+        { label: "느려지면 empty 고갈", goto: "producer", tone: "muted" },
+      ],
+    },
+  ]}
+/>
 
 ## 1. 세마포어 세 개가 각자 하는 일
 
@@ -77,17 +95,35 @@ N=3일 때 값이 어떻게 움직이는지 보자.
 
 핵심 아이디어는 이렇다. **잠들 수 있는 P를 락을 쥔 채로 호출하면 안 된다.** 생산자가 P(empty)와 P(mutex)의 순서를 바꿔 mutex를 먼저 잡았다고 하자. 버퍼 3칸이 모두 찬 상태에서 일어나는 일이다.
 
-```mermaid
-sequenceDiagram
-    participant Pr as 생산자
-    participant M as mutex
-    participant Co as 소비자
-    Pr->>M: P(mutex) 성공
-    Pr->>Pr: P(empty) empty=0 이라 잠듦 (mutex는 쥔 채)
-    Co->>Co: P(full) 성공
-    Co->>M: P(mutex) 생산자가 쥐고 있어 잠듦
-    Note over Pr,Co: 생산자는 V(empty)를, 소비자는 V(mutex)를 서로 기다린다
-```
+<SequenceTimeline
+  label="mutex를 먼저 잡아 생기는 교착"
+  participants={[
+    { id: "Pr", label: "생산자" },
+    { id: "M", label: "mutex" },
+    { id: "Co", label: "소비자" },
+  ]}
+  items={[
+    { from: "Pr", to: "M", text: "P(mutex) 성공" },
+    {
+      from: "Pr",
+      to: "Pr",
+      text: "P(empty): empty=0이라 잠듦 (mutex는 쥔 채)",
+      tone: "danger",
+    },
+    { from: "Co", to: "Co", text: "P(full) 성공" },
+    {
+      from: "Co",
+      to: "M",
+      text: "P(mutex): 생산자가 쥐고 있어 잠듦",
+      tone: "danger",
+    },
+    {
+      note: "생산자는 V(empty)를, 소비자는 V(mutex)를 서로 기다린다",
+      over: ["Pr", "Co"],
+      tone: "danger",
+    },
+  ]}
+/>
 
 생산자는 소비자가 `V(empty)`를 해 줘야 깨어나는데, 소비자는 생산자가 쥔 mutex를 못 얻어 거기까지 가지 못한다. 순환 대기다. 점유 대기, 비선점, 상호 배제, 순환 대기라는 데드락의 네 조건이 모두 성립한다. 자세한 조건은 [데드락과 우선순위 역전](/posts/cs/os/deadlock-priority-inversion/)에서 다룬다.
 
@@ -107,15 +143,35 @@ $$
 
 핵심 아이디어는 이렇다. **큐가 차면 생산자가 멈추게 해서, 과부하라는 사실을 상류로 전달한다.** 이것을 배압(backpressure)이라고 부른다. 반대로 무제한 큐는 과부하를 숨긴다.
 
-```mermaid
-flowchart TD
-    A[다운스트림이 느려짐] --> B[큐에 상한이 있는가?]
-    B -->|있음| C[큐가 참, 생산자가 막히거나 거절당함]
-    C --> D[상류가 속도를 줄이거나 재시도 정책 동작]
-    B -->|없음| E[큐가 계속 늘어남]
-    E --> F[대기 시간 폭증, 클라이언트는 이미 포기]
-    F --> G[메모리 고갈, OOM으로 종료, 큐 속 작업 유실]
-```
+<FlowSteps
+  label="다운스트림이 느려질 때 큐 상한에 따른 결과"
+  steps={[
+    { title: "다운스트림이 느려짐" },
+    { title: "큐에 상한이 있는가?", kind: "decision" },
+    {
+      split: [
+        {
+          label: "있음",
+          steps: [
+            { title: "큐가 참, 생산자가 막히거나 거절당함" },
+            { title: "상류가 속도를 줄이거나 재시도 정책 동작", tone: "accent" },
+          ],
+        },
+        {
+          label: "없음",
+          steps: [
+            { title: "큐가 계속 늘어남" },
+            { title: "대기 시간 폭증, 클라이언트는 이미 포기" },
+            {
+              title: "메모리 고갈, OOM으로 종료, 큐 속 작업 유실",
+              tone: "danger",
+            },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 무제한 큐의 증상은 이런 순서로 나타난다. 다운스트림(DB나 외부 API)이 느려지고, 서비스 메모리가 계속 늘고, 응답 시간이 수십 초가 되고, 결국 OOM으로 죽는다. 큐가 길어질수록 각 요청은 클라이언트가 포기한 뒤에 처리되므로 쓸모없는 일에 자원을 쓰게 된다. 재시작하면 큐에 있던 일도 사라진다.
 

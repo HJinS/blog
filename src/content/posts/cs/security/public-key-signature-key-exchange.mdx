@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:02:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "공개키 암호, 디지털 서명, 키 교환"
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: 공개키 암호의 암호화와 서명이 왜 다른 연산인지, ECDSA에서 nonce를 재사용하면 개인키가 드러나는 이유와 Ed25519의 결정적 nonce, X25519 키 교환과 전방 비밀성을 단계별로 이해한다.
 order: 3
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -27,15 +31,26 @@ order: 3
 - Ed25519는 그 문제를 어떻게 없앴는가?
 - 키 교환은 어떻게 공개값만 주고받아 같은 비밀을 만들고, 전방 비밀성은 어디서 오는가?
 
-```mermaid
-flowchart LR
-    A[대칭 암호 AEAD] --> B[키를 어떻게 나눠 갖나]
-    B --> C[키 교환 ECDHE]
-    B --> D[상대가 진짜인가]
-    D --> E[디지털 서명]
-    E --> F[공개키를 누가 보증하나]
-    F --> G[인증서 체인]
-```
+<FlowSteps
+  label="대칭 암호에서 인증서 체인까지 이어지는 질문"
+  steps={[
+    { title: "대칭 암호 AEAD" },
+    { title: "키를 어떻게 나눠 갖나" },
+    {
+      split: [
+        { steps: [{ title: "키 교환 ECDHE", tone: "accent" }] },
+        {
+          steps: [
+            { title: "상대가 진짜인가" },
+            { title: "디지털 서명", tone: "accent" },
+            { title: "공개키를 누가 보증하나" },
+            { title: "인증서 체인", tone: "accent" },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 ## 1. 대칭 암호의 한계: 키를 어떻게 나눠 갖나
 
@@ -252,18 +267,29 @@ needs a or b -> discrete log problem
 
 DH 자체는 상대가 누구인지 알려 주지 않는다. 중간에 끼어든 공격자가 양쪽과 따로 키 교환을 하면 둘 다 공격자와 비밀을 공유하게 된다. 그래서 키 교환은 반드시 서명과 묶어 쓴다.
 
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant M as Attacker
-    participant S as Server
-    C->>M: A (client public)
-    M->>S: M1 (attacker public)
-    S->>M: B (server public)
-    M->>C: M2 (attacker public)
-    Note over C,S: Client-Attacker key and Attacker-Server key differ
-    Note over C,S: Fix - server signs the handshake with its private key
-```
+<SequenceTimeline
+  label="서명 없는 DH에 끼어든 중간자"
+  participants={[
+    { id: "C", label: "클라이언트" },
+    { id: "M", label: "공격자" },
+    { id: "S", label: "서버" },
+  ]}
+  items={[
+    { from: "C", to: "M", text: "A (클라이언트 공개값)" },
+    { from: "M", to: "S", text: "M1 (공격자 공개값)", tone: "danger" },
+    { from: "S", to: "M", text: "B (서버 공개값)" },
+    { from: "M", to: "C", text: "M2 (공격자 공개값)", tone: "danger" },
+    {
+      note: "클라이언트-공격자 키와 공격자-서버 키가 다르다",
+      over: ["C", "S"],
+      tone: "danger",
+    },
+    {
+      note: "해결: 서버가 개인키로 핸드셰이크에 서명한다",
+      over: ["C", "S"],
+    },
+  ]}
+/>
 
 TLS 1.3에서는 서버가 핸드셰이크 내용에 개인키로 서명한 `CertificateVerify`를 보낸다. 공격자는 서버 개인키가 없으니 자기 공개값을 끼워 넣은 대화에 유효한 서명을 만들 수 없다.
 
@@ -283,11 +309,22 @@ RFC 8446은 TLS 1.3에서 정적 RSA와 정적 DH 방식을 제거했고, 남은
 
 **인증서**(certificate)는 "이 이름의 공개키는 이것이다"라는 문장에 믿을 만한 제3자가 서명한 문서다. 그 제3자를 인증 기관(Certificate Authority, CA)이라고 한다. 인터넷에서 쓰는 형식은 RFC 5280의 X.509 프로파일이다.
 
-```mermaid
-flowchart BT
-    L[Leaf cert - example.com public key] -->|signed by| I[Intermediate CA]
-    I -->|signed by| R[Root CA - in OS or browser trust store]
-```
+<FlowSteps
+  label="인증서 체인"
+  steps={[
+    {
+      title: "Leaf 인증서",
+      detail: "example.com 공개키",
+      branches: [{ label: "서명한 CA" }],
+    },
+    { title: "Intermediate CA", branches: [{ label: "서명한 CA" }] },
+    {
+      title: "Root CA",
+      detail: "OS나 브라우저 trust store에 있음",
+      tone: "accent",
+    },
+  ]}
+/>
 
 ### 단계별 검증
 

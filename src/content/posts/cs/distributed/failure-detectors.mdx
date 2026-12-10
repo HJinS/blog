@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:15:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "장애 감지기: 고정 타임아웃, φ accrual, SWIM, 그리고 완벽한 감지가 불가능한 이유"
 featured: false
 draft: false
@@ -13,6 +14,10 @@ description: 응답이 늦은 노드와 죽은 노드를 구분할 수 없다는
 order: 4
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
+
 ## 개요
 
 리더 선출, 복제본 재배치, 멤버십 관리, 쿼럼 계산은 모두 "누가 죽었는가"에 대한 의견 위에 서 있다. 그 의견을 내놓는 모듈이 장애 감지기(failure detector)다. 이 글은 앞선 [일관성 모델과 쿼럼](/posts/cs/distributed/consistency-models-quorum/)에서 쿼럼이 "살아 있는 노드"를 전제로 계산된다는 점을 봤다면, 그 전제가 어떻게 만들어지는지 이어서 본다. 다음 글인 [Raft 합의](/posts/cs/distributed/raft-consensus/)의 선거 타임아웃도 같은 문제의 한 사례다.
@@ -23,18 +28,28 @@ order: 4
 
 노드 q가 노드 p를 지켜본다고 하자. p가 보낸 하트비트가 오지 않을 때 q가 아는 사실은 "아직 도착하지 않았다"뿐이다.
 
-```mermaid
-flowchart TD
-    A[하트비트가 오지 않는다] --> B[원인은?]
-    B -->|p가 죽음| C[앞으로도 오지 않는다]
-    B -->|p의 GC 정지나 CPU 기아| D[곧 도착한다]
-    B -->|패킷 손실과 재전송| E[조금 늦게 도착한다]
-    B -->|네트워크 혼잡| F[한참 뒤 도착한다]
-    C --> G[q에게는 모두 같은 관측: 침묵]
-    D --> G
-    E --> G
-    F --> G
-```
+<FlowSteps
+  label="하트비트가 오지 않는 네 가지 원인"
+  steps={[
+    { title: "하트비트가 오지 않는다" },
+    { title: "원인은?", kind: "decision" },
+    {
+      split: [
+        { label: "p가 죽음", steps: [{ title: "앞으로도 오지 않는다" }] },
+        {
+          label: "p의 GC 정지나 CPU 기아",
+          steps: [{ title: "곧 도착한다" }],
+        },
+        {
+          label: "패킷 손실과 재전송",
+          steps: [{ title: "조금 늦게 도착한다" }],
+        },
+        { label: "네트워크 혼잡", steps: [{ title: "한참 뒤 도착한다" }] },
+      ],
+    },
+    { title: "q에게는 모두 같은 관측: 침묵", tone: "accent" },
+  ]}
+/>
 
 어떤 타임아웃 T를 골라도 T보다 늦게 도착하는 메시지는 있을 수 있다. 그래서 완벽한 감지를 보장하는 감지기는 비동기 네트워크에서 만들 수 없다. 실용 시스템이 목표로 삼는 것은 "결국에는 정확해지는" 감지기다. 네트워크가 안정되면 오탐이 사라진다는 뜻이다.
 
@@ -127,30 +142,45 @@ B: jittery intervals reach phi = 8 later (tB)
 
 Das, Gupta, Motivala(2002)의 SWIM은 각 멤버가 프로토콜 주기마다 무작위로 한 멤버 j에게 ping을 보내는 방식이다. 멤버당 부하가 n과 무관한 상수다. 응답이 없을 때 바로 의심하지 않고 다른 k개 멤버에게 대신 확인해 달라고 부탁한다.
 
-```mermaid
-sequenceDiagram
-    participant Mi as Mi (감시자)
-    participant Mk as Mk (중개자)
-    participant Mj as Mj (대상)
-    Mi->>Mj: 1 ping
-    Note over Mi,Mj: 직접 경로 유실, ack 타임아웃
-    Mi->>Mk: 2 ping-req(j)
-    Mk->>Mj: 3 ping
-    Mj-->>Mk: 4 ack
-    Mk-->>Mi: 5 ack 전달
-    Note over Mi: 5가 도착하면 j는 살아 있음, 오지 않을 때만 suspect
-```
+<SequenceTimeline
+  label="SWIM의 간접 probe"
+  participants={[
+    { id: "Mi", label: "Mi", detail: "감시자" },
+    { id: "Mk", label: "Mk", detail: "중개자" },
+    { id: "Mj", label: "Mj", detail: "대상" },
+  ]}
+  items={[
+    { from: "Mi", to: "Mj", text: "ping" },
+    { note: "직접 경로 유실, ack 타임아웃", over: ["Mi", "Mj"], tone: "danger" },
+    { from: "Mi", to: "Mk", text: "ping-req(j)" },
+    { from: "Mk", to: "Mj", text: "ping" },
+    { from: "Mj", to: "Mk", text: "ack", reply: true },
+    { from: "Mk", to: "Mi", text: "ack 전달", reply: true, tone: "accent" },
+    { note: "5가 도착하면 j는 살아 있음, 오지 않을 때만 suspect", over: "Mi" },
+  ]}
+/>
 
 Mi와 Mj 사이 링크만 나쁜 경우에도 다른 경로로 확인되므로 즉시 의심하지 않는다. 의심이 생기면 별도 브로드캐스트 없이 이후 ping과 ack 메시지에 덧붙여(piggyback) 전염병처럼 퍼진다. SWIM 논문은 이 전파 지연이 멤버 수에 대해 로그적으로, 즉 $O(\log n)$ 주기 수준으로 천천히 늘어난다고 분석한다.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Alive
-    Alive --> Suspect: 직접 및 간접 probe 모두 실패
-    Suspect --> Alive: 대상이 incarnation을 올려 반박
-    Suspect --> Dead: suspicion 타임아웃 안에 반박 없음
-    Dead --> [*]
-```
+<StateDiagram
+  label="SWIM 멤버의 상태 전이"
+  states={[
+    { id: "Alive" },
+    { id: "Suspect", tone: "accent" },
+    { id: "Dead", tone: "danger" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "Alive" },
+    { from: "Alive", to: "Suspect", label: "직접 및 간접 probe 모두 실패" },
+    { from: "Suspect", to: "Alive", label: "대상이 incarnation을 올려 반박" },
+    {
+      from: "Suspect",
+      to: "Dead",
+      label: "suspicion 타임아웃 안에 반박 없음",
+    },
+    { from: "Dead", to: "[*]" },
+  ]}
+/>
 
 incarnation 번호(incarnation number)는 멤버마다 붙는 세대 번호로, 그룹에 들어올 때 0에서 시작하고 그 멤버 자신만 올릴 수 있다. 같은 멤버에 대한 suspect와 alive 메시지가 엇갈려 도착해도 번호가 큰 쪽을 믿으면 된다. suspect된 멤버는 자기 incarnation 번호를 올린 alive 메시지로 반박할 수 있다. 반박 없이 suspicion 타임아웃이 지나야 dead가 확정되므로, 의심과 확정 사이에 한 번의 유예가 생긴다.
 

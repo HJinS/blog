@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T06:05:00.000Z
-modDatetime: 2026-11-29T12:45:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "힙과 타이머: 이진 힙에서 타이밍 휠까지"
 featured: false
 draft: false
@@ -13,6 +13,8 @@ tags:
 description: 이진 힙의 sift-up과 sift-down을 숫자로 따라가 보고, 취소가 잦은 대량 타임아웃 앞에서 힙이 왜 힘들어지는지, 그리고 Kafka와 Netty가 타이밍 휠로 이 문제를 어떻게 푸는지 이해한다.
 order: 6
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 
 ## 개요
 
@@ -410,17 +412,30 @@ LWN의 예시를 따라가 보자. 36 jiffies 뒤에 만료될 타이머는 31 j
 
 Kubernetes 컨트롤러는 실패한 오브젝트를 다시 처리할 때 간격을 점점 늘린다(지수 백오프). client-go의 지연 큐는 `AddAfter`로 받은 항목 중 지연이 0 이하인 것은 바로 작업 큐에 넣고, 나머지는 채널을 거쳐 `readyAt`(처리 가능 시각)을 키로 하는 최소 힙에 보관한다. 소스 주석도 가장 작은 `readyAt`을 가진 항목이 루트에 있다고 적는다.
 
-```mermaid
-flowchart LR
-  A["AddAfter(item, delay)"] --> Z{"delay가 0 이하인가"}
-  Z -- "예" --> D
-  Z -- "아니오" --> B["waitingForAddCh"]
-  B --> C{"readyAt이 지금보다 뒤인가"}
-  C -- "아니오" --> D["작업 큐에 즉시 Add"]
-  C -- "예" --> E["최소 힙 waitingForQueue"]
-  E --> F["루트 readyAt까지 타이머 대기"]
-  F --> D
-```
+<FlowSteps
+  label="AddAfter가 항목을 작업 큐로 보내는 경로"
+  steps={[
+    { title: "AddAfter(item, delay)" },
+    {
+      title: "delay가 0 이하인가",
+      branches: [
+        { label: "예", goto: "add" },
+        { label: "아니오" },
+      ],
+    },
+    { title: "waitingForAddCh" },
+    {
+      title: "readyAt이 지금보다 뒤인가",
+      branches: [
+        { label: "아니오", goto: "add" },
+        { label: "예" },
+      ],
+    },
+    { title: "최소 힙 waitingForQueue" },
+    { title: "루트 readyAt까지 타이머 대기" },
+    { id: "add", title: "작업 큐에 즉시 Add", tone: "accent" },
+  ]}
+/>
 
 같은 항목이 다시 들어올 때의 처리가 3절에서 말한 인덱스 힙의 실제 사례다. 소스는 항목마다 힙 안의 `index`를 들고 있고, 기존 항목의 `readyAt`보다 이른 시각으로 다시 들어오면 시각을 앞당기고 `heap.Fix(q, existing.index)`를 호출한다. 위치를 알고 있으니 $O(\log n)$이다. 더 늦은 시각으로 들어오면 갱신하지 않는다.
 

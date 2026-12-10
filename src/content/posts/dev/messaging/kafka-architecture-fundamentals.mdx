@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-09-09T00:00:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "Kafka 기본 구조: 이벤트 스트리밍, 클러스터, 복제와 ISR, Log Compaction"
 slug: kafka-architecture-fundamentals
 featured: false
@@ -9,6 +10,9 @@ tags:
 description: Kafka의 핵심 개념부터 메시지 흐름, Log Compaction, Producer/Consumer 프로토콜까지 — Apache Kafka 공식 문서 기준의 완전한 이해
 order: 1
 ---
+
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
 
 
 ## 개요
@@ -214,45 +218,81 @@ Kafka 클러스터는 다음 성능을 제공한다:
 
 ### 클러스터 아키텍처 다이어그램
 
-```mermaid
-graph TB
-    subgraph Cluster["Kafka Cluster"]
-        subgraph B0["Broker 0"]
-            P0L["Partition 0<br/>Leader<br/>offset 0-99"]
-            P1F["Partition 1<br/>Follower<br/>복제 중"]
-        end
-        
-        subgraph B1["Broker 1"]
-            P1L["Partition 1<br/>Leader<br/>offset 100-199"]
-            P2F["Partition 2<br/>Follower<br/>복제 중"]
-        end
-        
-        subgraph B2["Broker 2"]
-            P2L["Partition 2<br/>Leader<br/>offset 200-299"]
-            P0F["Partition 0<br/>Follower<br/>복제 중"]
-        end
-        
-        subgraph Controller["Controller & Metadata"]
-            META["ZooKeeper 또는 KRaft<br/>- Broker 상태 추적<br/>- Leader 선출<br/>- Partition 메타데이터"]
-        end
-    end
-    
-    Producer["Producer<br/>메시지 전송"]
-    Consumer["Consumer Group<br/>메시지 소비"]
-    
-    Producer -->|ProduceRequest| P0L
-    Producer -->|ProduceRequest| P1L
-    
-    P0L -->|Replication| P0F
-    P1L -->|Replication| P1F
-    
-    P0L -->|FetchRequest| Consumer
-    P1L -->|FetchRequest| Consumer
-    
-    B0 -.->|Metadata| META
-    B1 -.->|Metadata| META
-    B2 -.->|Metadata| META
-```
+<BlockDiagram
+  label="Kafka 클러스터 구성"
+  items={[
+    { title: "Producer", detail: "메시지 전송" },
+    { link: "ProduceRequest", detail: "Partition 0, 1의 Leader로" },
+    {
+      group: "Kafka 클러스터",
+      items: [
+        {
+          row: [
+            {
+              group: "Broker 0",
+              items: [
+                {
+                  title: "Partition 0",
+                  tag: "Leader",
+                  detail: "offset 0-99",
+                  tone: "accent",
+                },
+                {
+                  title: "Partition 1",
+                  tag: "Follower",
+                  detail: "Broker 1의 Leader에서 복제 중",
+                  tone: "muted",
+                },
+              ],
+            },
+            {
+              group: "Broker 1",
+              items: [
+                {
+                  title: "Partition 1",
+                  tag: "Leader",
+                  detail: "offset 100-199",
+                  tone: "accent",
+                },
+                {
+                  title: "Partition 2",
+                  tag: "Follower",
+                  detail: "복제 중",
+                  tone: "muted",
+                },
+              ],
+            },
+            {
+              group: "Broker 2",
+              items: [
+                {
+                  title: "Partition 2",
+                  tag: "Leader",
+                  detail: "offset 200-299",
+                  tone: "accent",
+                },
+                {
+                  title: "Partition 0",
+                  tag: "Follower",
+                  detail: "Broker 0의 Leader에서 복제 중",
+                  tone: "muted",
+                },
+              ],
+            },
+          ],
+        },
+        { link: "Metadata", detail: "모든 Broker", dashed: true },
+        {
+          title: "Controller와 메타데이터",
+          detail: "ZooKeeper 또는 KRaft",
+          lines: ["Broker 상태 추적", "Leader 선출", "Partition 메타데이터"],
+        },
+      ],
+    },
+    { link: "FetchRequest", detail: "Partition 0, 1의 Leader에서" },
+    { title: "Consumer Group", detail: "메시지 소비" },
+  ]}
+/>
 
 ### 핵심 개념
 
@@ -851,35 +891,62 @@ RecordBatch Header:
 
 Producer가 메시지를 보내는 전체 과정:
 
-```mermaid
-sequenceDiagram
-    participant P as Producer<br/>(Client)
-    participant B as Broker<br/>(Leader)
-    participant F as Broker<br/>(Follower)
-    
-    P->>P: send(record)
-    P->>P: Partitioner: 파티션 결정
-    P->>P: Serializer: key, value <- bytes
-    P->>P: RecordAccumulator: 배치 버퍼에 추가
-    
-    Note over P: batch.size 도달 또는 linger.ms 경과 대기
-    
-    P->>B: ProduceRequest (배치)
-    B->>B: 메시지 검증 <- 로그에 append
-    B->>F: 복제 트리거 (Fetch 유도)
-    F->>F: 메시지 복제 <- 자신의 로그에 append
-    
-    alt acks=0 (Fire-and-forget)
-        Note over B: ACK 안 보냄
-    else acks=1 (Leader ACK)
-        B->>P: ProduceResponse (ACK)
-    else acks=all (All ISR ACK)
-        F->>B: 복제 완료 신호
-        B->>P: ProduceResponse (ACK)
-    end
-    
-    P->>P: Callback/Future: onSuccess() 또는 onFailure()
-```
+<SequenceTimeline
+  label="Producer 전송 흐름과 acks 설정"
+  participants={[
+    { id: "P", label: "Producer", detail: "클라이언트" },
+    { id: "B", label: "Broker", detail: "Leader" },
+    { id: "F", label: "Broker", detail: "Follower" },
+  ]}
+  items={[
+    { from: "P", to: "P", text: "send(record)" },
+    { from: "P", to: "P", text: "Partitioner: 파티션 결정" },
+    { from: "P", to: "P", text: "Serializer: key, value <- bytes" },
+    { from: "P", to: "P", text: "RecordAccumulator: 배치 버퍼에 추가" },
+    { note: "batch.size 도달 또는 linger.ms 경과 대기", over: "P" },
+    { from: "P", to: "B", text: "ProduceRequest (배치)" },
+    { from: "B", to: "B", text: "메시지 검증 <- 로그에 append" },
+    { from: "B", to: "F", text: "복제 트리거 (Fetch 유도)" },
+    { from: "F", to: "F", text: "메시지 복제 <- 자신의 로그에 append" },
+    {
+      frame: "alt",
+      sections: [
+        {
+          label: "acks=0 (보내고 잊기)",
+          items: [{ note: "ACK 안 보냄", over: "B", tone: "default" }],
+        },
+        {
+          label: "acks=1 (Leader만 확인)",
+          items: [
+            {
+              from: "B",
+              to: "P",
+              text: "ProduceResponse (ACK)",
+              reply: true,
+            },
+          ],
+        },
+        {
+          label: "acks=all (ISR 전체 확인)",
+          items: [
+            { from: "F", to: "B", text: "복제 완료 신호" },
+            {
+              from: "B",
+              to: "P",
+              text: "ProduceResponse (ACK)",
+              reply: true,
+            },
+          ],
+        },
+      ],
+    },
+    {
+      from: "P",
+      to: "P",
+      text: "Callback/Future: onSuccess() 또는 onFailure()",
+    },
+  ]}
+/>
 
 ### ProduceRequest/Response 프로토콜
 
@@ -1209,26 +1276,26 @@ props.put("max.in.flight.requests.per.connection", 5);  # 최대 5개 요청 동
 **주의:** 본 섹션은 **Kafka 2.x ~ 3.x의 Classic Consumer Group Protocol**을 설명합니다. 
 Kafka 4.0+에서는 새로운 Consumer Protocol이 도입되어 일부 동작이 달라질 수 있습니다.
 
-```mermaid
-graph TD
-    C["Consumer"]
-    CG["Consumer Group<br/>Coordinator"]
-    P0["Partition 0<br/>Leader"]
-    P1["Partition 1<br/>Leader"]
-    
-    C -->|JoinRequest| CG
-    CG -->|할당 결정| CG
-    CG -->|AssignmentResponse| C
-    
-    C -->|FetchRequest| P0
-    P0 -->|메시지 + 메타데이터| C
-    
-    C -->|FetchRequest| P1
-    P1 -->|메시지 + 메타데이터| C
-    
-    C -->|OffsetCommit| CG
-    CG -->|__consumer_offsets 저장| CG
-```
+<SequenceTimeline
+  label="Consumer의 그룹 참여, Fetch, 오프셋 커밋"
+  participants={[
+    { id: "C", label: "Consumer" },
+    { id: "G", label: "Consumer Group", detail: "Coordinator" },
+    { id: "P0", label: "Partition 0", detail: "Leader" },
+    { id: "P1", label: "Partition 1", detail: "Leader" },
+  ]}
+  items={[
+    { from: "C", to: "G", text: "JoinRequest" },
+    { from: "G", to: "G", text: "할당 결정" },
+    { from: "G", to: "C", text: "AssignmentResponse", reply: true },
+    { from: "C", to: "P0", text: "FetchRequest" },
+    { from: "P0", to: "C", text: "메시지 + 메타데이터", reply: true },
+    { from: "C", to: "P1", text: "FetchRequest" },
+    { from: "P1", to: "C", text: "메시지 + 메타데이터", reply: true },
+    { from: "C", to: "G", text: "OffsetCommit" },
+    { from: "G", to: "G", text: "__consumer_offsets 저장" },
+  ]}
+/>
 
 **Consumer 상태 저장** (__consumer_offsets):
 

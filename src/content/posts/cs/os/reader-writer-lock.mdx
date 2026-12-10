@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:08:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: 읽기-쓰기 락
 featured: false
 draft: false
@@ -12,6 +13,10 @@ tags:
 description: 읽기는 동시에, 쓰기는 혼자서 허용하는 읽기-쓰기 락의 상태와 읽기 선호·쓰기 선호 정책, writer starvation, 업그레이드와 재귀 읽기 데드락을 이해한다.
 order: 6
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 
 ## 개요
 
@@ -51,16 +56,23 @@ RWLock의 상태는 보통 세 가지로 표현한다. 읽기 카운트 r, 쓰�
 - 읽기 진입: w가 없으면 r을 1 올리고 들어간다. 이 증가는 원자 연산이다.
 - 쓰기 진입: r이 0이고 w도 없을 때만 w를 켜고 들어간다.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Free
-    Free --> Reading: 읽기 진입, r 증가
-    Reading --> Reading: 다른 읽기 진입, r 증가
-    Reading --> Reading: 읽기 퇴장, r이 0보다 큼
-    Reading --> Free: 마지막 읽기 퇴장, r이 0
-    Free --> Writing: 쓰기 진입, w 켜짐
-    Writing --> Free: 쓰기 퇴장
-```
+<StateDiagram
+  label="읽기-쓰기 락의 상태"
+  states={[
+    { id: "Free" },
+    { id: "Reading", tone: "accent" },
+    { id: "Writing", tone: "danger" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "Free" },
+    { from: "Free", to: "Reading", label: "읽기 진입, r 증가" },
+    { from: "Reading", to: "Reading", label: "다른 읽기 진입, r 증가" },
+    { from: "Reading", to: "Reading", label: "읽기 퇴장, r이 0보다 큼" },
+    { from: "Reading", to: "Free", label: "마지막 읽기 퇴장, r이 0" },
+    { from: "Free", to: "Writing", label: "쓰기 진입, w 켜짐" },
+    { from: "Writing", to: "Free", label: "쓰기 퇴장" },
+  ]}
+/>
 
 여기까지는 단순하다. 문제는 읽기가 이미 들어와 있는 도중에 쓰기가 도착했을 때다. 쓰기는 `Reading` 상태에서 기다려야 한다. 그 사이 새 읽기가 도착하면 락은 둘 중 하나를 선택해야 한다.
 
@@ -141,16 +153,30 @@ glibc 논의에서 메인테이너는 "한쪽을 대체로 선호하되 기아�
 
 읽기 락을 쥔 채로 조건을 확인하다가 "값을 바꿔야겠다"고 판단하는 경우가 있다. 이때 읽기 락을 쓰기 락으로 올리려 하면(upgrade) 멈춘다.
 
-```mermaid
-sequenceDiagram
-    participant T as Thread T
-    participant L as RWLock
-    T->>L: readLock 획득, r이 1
-    T->>L: writeLock 요청
-    Note over L: 쓰기는 r이 0이어야 진입
-    L-->>T: 대기, 자신의 읽기가 끝나기를 기다림
-    Note over T,L: T는 L을 기다리고 L은 T를 기다린다
-```
+<SequenceTimeline
+  label="읽기 락을 쥔 채 쓰기 락으로 올리려 할 때의 교착"
+  participants={[
+    { id: "T", label: "스레드 T" },
+    { id: "L", label: "RWLock" },
+  ]}
+  items={[
+    { from: "T", to: "L", text: "readLock 획득, r이 1" },
+    { from: "T", to: "L", text: "writeLock 요청" },
+    { note: "쓰기는 r이 0이어야 진입", over: "L" },
+    {
+      from: "L",
+      to: "T",
+      text: "대기, 자신의 읽기가 끝나기를 기다림",
+      reply: true,
+      tone: "danger",
+    },
+    {
+      note: "T는 L을 기다리고 L은 T를 기다린다",
+      over: ["T", "L"],
+      tone: "danger",
+    },
+  ]}
+/>
 
 쓰기는 r이 0일 때만 들어가는데, r을 올린 장본인이 바로 자기 자신이다. 자기 읽기가 끝나기를 자기가 기다리는 자기 교착이다. 두 스레드가 동시에 업그레이드를 시도하면 서로의 읽기를 기다린다.
 
@@ -176,11 +202,22 @@ T2: Lock()     # writer waits, new RLock is blocked from now on
 T1: RLock()    # blocked: T2 is waiting, T2 waits for T1's first RLock
 ```
 
-```mermaid
-flowchart LR
-    T1["T1: 두 번째 RLock 대기"] -->|writer 때문에 막힘| T2["T2: Lock 대기"]
-    T2 -->|T1의 첫 RLock 해제를 기다림| T1
-```
+<FlowSteps
+  label="재귀 RLock과 대기 중인 writer의 교착"
+  steps={[
+    {
+      id: "t1",
+      title: "T1: 두 번째 RLock 대기",
+      branches: [{ label: "writer 때문에 막힘" }],
+    },
+    {
+      title: "T2: Lock 대기",
+      branches: [
+        { label: "T1의 첫 RLock 해제를 기다림", goto: "t1", tone: "danger" },
+      ],
+    },
+  ]}
+/>
 
 T1의 두 번째 `RLock`은 writer T2 때문에 막히고, T2는 T1의 첫 번째 `RLock` 때문에 막힌다. 점유하면서 기다리는 상태와 순환 대기가 함께 성립하니 교착이다. 교착 조건 자체는 [교착 상태와 우선순위 역전](/posts/cs/os/deadlock-priority-inversion/) 글에서 정리한다.
 
