@@ -99,10 +99,7 @@ const ogImage = ogImageUrl
 
   <main
     id="main-content"
-    class:list={[
-      isWide ? "app-layout-wide" : "app-layout",
-      { "mt-8": !config.features.showBackButton },
-    ]}
+    class:list={["app-layout", { "mt-8": !config.features.showBackButton }]}
     data-pagefind-body
   >
     <h1
