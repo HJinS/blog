@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:35:00.000Z
+modDatetime: 2026-12-10T08:52:00.000Z
 title: HPA 알고리즘, 비율 공식과 tolerance와 안정화 윈도우
 featured: false
 draft: false
@@ -11,7 +12,11 @@ tags:
   - controller
 description: HPA가 현재 메트릭과 목표의 비율로 replicas를 계산하고, tolerance와 안정화 윈도우와 속도 정책으로 흔들림을 줄이는 과정, 그리고 requests가 없으면 멈추는 이유를 따라간다.
 order: 27
+postLayout: wide
 ---
+
+import HpaBoard from "@/components/interactive/k8s-board/hpa/HpaBoard";
+
 
 ## 개요
 
@@ -235,6 +240,10 @@ behavior:
 마지막으로 결과를 `minReplicas`와 `maxReplicas`로 자르고, 한계에 걸리면 `ScalingLimited` condition이 켜진다. 이후 Deployment -> ReplicaSet -> Pod는 평범한 reconcile이다.
 
 생기는 문제는 느린 내림이다. 기본 300초 때문에 부하가 끝난 뒤에도 5분 가까이 파드가 남아서 "안 줄어든다"로 보인다. 이것은 고장이 아니라 설계다.
+
+아래 보드는 지금까지의 규칙을 15초 주기마다 한 번씩 적용한다. 부하 시나리오는 글의 예시(실습의 200% 부하, 3절의 90%, 4절의 tolerance 경계, 6절의 추천값 표)이고, 목표값, tolerance, 안정화 윈도우, min/max를 바꾸거나 requests를 빼 7절의 `<unknown>` 상태를 볼 수 있다.
+
+<HpaBoard client:visible />
 
 ## 7. 실제로 막히는 경우: requests 누락과 그 밖의 패턴
 
