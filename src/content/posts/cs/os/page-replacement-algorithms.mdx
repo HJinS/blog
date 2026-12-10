@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T05:45:00.000Z
+modDatetime: 2026-12-10T06:03:00.000Z
 title: "페이지 교체 알고리즘: Belady 모순, Clock, 스캔 내성"
 featured: false
 draft: false
@@ -12,6 +13,8 @@ tags:
 description: 물리 메모리가 가득 찼을 때 어떤 페이지를 내보낼지 정하는 FIFO, LRU, Clock을 직접 손으로 세어 비교하고, 메모리를 늘렸는데 폴트가 늘어나는 Belady 모순과 대량 스캔이 캐시를 망치는 이유를 이해한다.
 order: 11
 ---
+
+import PageReplacementVisualizer from "@/components/interactive/page-replacement/PageReplacementVisualizer";
 
 ## 개요
 
@@ -95,6 +98,10 @@ FIFO(First-In First-Out)의 아이디어는 한 줄이다. **가장 먼저 들�
 적중은 5, 6번째 접근 2번뿐이다. 폴트는 12 - 2 = **10회**다.
 
 메모리를 3칸에서 4칸으로 늘렸는데 폴트가 9회에서 10회로 늘었다. 이 현상을 Belady 모순(Belady's anomaly)이라 부른다. 1969년 Belady, Nelson, Shedler가 보고했다.
+
+아래 위젯은 같은 참조열을 프레임 3개와 4개로 나란히 실행한다. 끝까지 재생하면 폴트가 9회와 10회로 갈린다. 알고리즘을 LRU로 바꾸면 3절의 10회와 8회가, Clock으로 바꾸면 4절에서 설명할 참조 비트와 시계 바늘의 움직임이, OPT로 바꾸면 하한선이 같은 입력으로 보인다. 참조열과 프레임 수도 바꿔 볼 수 있다.
+
+<PageReplacementVisualizer client:visible initialAlgorithm="fifo" initialFrames={3} initialCompare />
 
 ### 왜 이런 일이 생기는가
 
