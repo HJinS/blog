@@ -2,7 +2,7 @@
  * Data model for <FlowSteps>: a top-to-bottom list of steps where a decision
  * either continues to the next step or leaves the main path. Leaving branches
  * end in a short result ("401 Unauthorized") or jump to another step by id
- * ("back to step 1"), which is the part mermaid draws as a tangle of edges.
+ * ("back to step 1"), so the leaving edges never cross the main path.
  * A split runs two or more short lanes side by side; they join into the step
  * after the split, or end on their own when nothing follows. A step marked
  * `end` stops its path, so a graph with several end points can still be laid

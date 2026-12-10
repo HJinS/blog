@@ -3,7 +3,6 @@
 @import "./typography.css";
 @import "rehype-callouts/theme/obsidian";
 @import "katex/dist/katex.min.css";
-@import "./diagrams.css";
 
 /* D2Coding Font - 로컬 파일 로드 */
 @font-face {
@@ -38,6 +37,18 @@
   [role="button"]:not(:disabled) {
     cursor: pointer;
   }
+  /* A title made of one long identifier (`@TransactionalEventListener(...)`)
+     has no break point, so an inline-block heading would grow past a narrow
+     screen. Cap headings at their container and break such a word only
+     when it cannot fit. */
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    @apply max-w-full wrap-break-word;
+  }
 }
 
 @utility max-w-app {
@@ -46,17 +57,6 @@
 
 @utility app-layout {
   @apply max-w-app mx-auto w-full px-4;
-}
-
-/* Width of `postLayout: wide` posts. Change it here only. */
-@utility max-w-app-wide {
-  @apply max-w-5xl;
-}
-
-/* On wide posts every app-layout container (header, back button, main,
-   footer) widens together, so their left and right edges stay aligned. */
-[data-layout="wide"] .app-layout {
-  @apply max-w-app-wide;
 }
 
 @utility active-nav {

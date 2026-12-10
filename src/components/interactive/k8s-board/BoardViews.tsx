@@ -177,6 +177,18 @@ function ResourceBar({
   );
 }
 
+/**
+ * Lets a taint or label such as `node-role.kubernetes.io/control-plane:...`
+ * wrap after `/`, `:` and `=` instead of in the middle of a word.
+ */
+function withPathBreaks(text: string) {
+  return text
+    .split(/(?<=[/:=])/)
+    .flatMap((part, index) =>
+      index === 0 ? [part] : [<wbr key={index} />, part]
+    );
+}
+
 export function NodeCard({ node }: { node: BoardNode }) {
   const allocated = allocatedOn(node);
   const chosen = node.verdict?.tone === "chosen";
@@ -190,9 +202,9 @@ export function NodeCard({ node }: { node: BoardNode }) {
         {node.tags?.map(tag => (
           <span
             key={tag}
-            class="border-border text-muted-foreground rounded border px-1 font-mono text-[10px] break-all"
+            class="border-border text-muted-foreground rounded border px-1 font-mono text-[10px] wrap-break-word"
           >
-            {tag}
+            {withPathBreaks(tag)}
           </span>
         ))}
       </div>

@@ -18,7 +18,6 @@ import {
   transformerRenderWhitespace,
 } from "@shikijs/transformers";
 import { transformerFileName } from "./src/utils/transformers/fileName";
-import { remarkMermaid } from "./src/utils/remarkMermaid";
 import config from "./astro-paper.config";
 
 // Posts moved into `<group>/<sub>` category folders: the old flat URLs redirect
@@ -232,7 +231,6 @@ export default defineConfig({
   markdown: {
     processor: unified({
       remarkPlugins: [
-        remarkMermaid,
         remarkMath,
         remarkToc,
         [remarkCollapse, { test: "Table of contents" }],
