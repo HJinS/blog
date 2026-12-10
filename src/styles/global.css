@@ -47,9 +47,15 @@
   @apply max-w-app mx-auto w-full px-4;
 }
 
-/* `layout: wide` posts: same gutters as app-layout, wider column. */
-@utility app-layout-wide {
-  @apply mx-auto w-full max-w-6xl px-4;
+/* Width of `postLayout: wide` posts. Change it here only. */
+@utility max-w-app-wide {
+  @apply max-w-5xl;
+}
+
+/* On wide posts every app-layout container (header, back button, main,
+   footer) widens together, so their left and right edges stay aligned. */
+[data-layout="wide"] .app-layout {
+  @apply max-w-app-wide;
 }
 
 @utility active-nav {
