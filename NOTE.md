@@ -106,6 +106,8 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 - 예시 컴포넌트
   - `src/components/interactive/lru/LruCacheVisualizer.tsx`: `initialCapacity`(1~6), 「예시」 버튼으로 재생할 `exampleCapacity`와 `exampleOperations`(`{ kind: "put", key, value }`, `{ kind: "get", key }` 배열)를 받습니다. 사용 예: `lru-cache-design.mdx`
   - `src/components/interactive/page-replacement/PageReplacementVisualizer.tsx`: `initialAlgorithm`(`fifo`, `lru`, `clock`, `opt`), `initialFrames`(1~7), `initialCompare`(프레임 N개와 N+1개 비교), `initialReference`(공백 구분 참조열)를 받습니다. 사용 예: `page-replacement-algorithms.mdx`
+  - `src/components/interactive/qos/QosCalculator.tsx`: `initialPreset`(`article`, `guaranteed`, `limits-only`, `no-cpu-limit`, `partial`, `besteffort`, `qosPresets.ts` 참고)을 받습니다. 사용 예: `requests-limits-qos-cgroup.mdx`
+  - `src/components/interactive/dns-ndots/DnsNdotsCalculator.tsx`: `initialPreset`(`external`, `same-ns`, `other-ns`, `node-search`, `dnsPresets.ts` 참고)을 받습니다. 사용 예: `cluster-dns-ndots-coredns.mdx`
 - 상태 계산은 UI와 분리된 순수 함수 모델(`*Model.ts`)에 두고, 옆에 `*.test.ts`로 vitest 단위 테스트를 둡니다. `pnpm test`로 실행합니다.
 - `draft: true` 글은 dev 서버(`pnpm dev`)에서만 보이고 빌드에서는 빠집니다. 발행 전에 `http://localhost:4321/posts/<대분류>/<소분류>/<파일명>/`으로 열어 위젯을 확인할 수 있습니다.
 
