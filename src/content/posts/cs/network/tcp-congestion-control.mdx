@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T05:34:00.000Z
+modDatetime: 2026-12-10T11:20:00.000Z
 title: TCP 혼잡 제어 - Slow Start, AIMD, CUBIC, BBR
 featured: false
 draft: false
@@ -11,6 +12,8 @@ tags:
 description: 송신자가 네트워크 상태를 모른 채 cwnd를 키우고 줄이는 원리를 Slow Start, AIMD, CUBIC, BBR 순서로 따라가며, 긴 RTT 경로에서 처리량이 안 나오는 이유를 이해한다.
 order: 5
 ---
+
+import CwndGraph from "@/components/interactive/tcp-cwnd/CwndGraph";
 
 ## 개요
 
@@ -89,6 +92,8 @@ on 3 dupACK: ssthresh = max(cwnd/2, 2*MSS); cwnd = ssthresh; retransmit
 on RTO:      ssthresh = max(cwnd/2, 2*MSS); cwnd = 1*MSS   // slow start 재시작
 ```
 
+위 표와 코드의 "3 dup ACK 뒤 cwnd = ssthresh"는 빠른 복구가 끝난 뒤의 값만 적은 단순화다. RFC 5681 3.2절의 빠른 복구는 재전송 직후 cwnd를 ssthresh + 3 SMSS로 부풀리고(수신자가 이미 받아 둔 세그먼트 3개만큼), 그 뒤 중복 ACK가 올 때마다 1 SMSS씩 늘려 그동안 새 데이터를 조금씩 보낸다. 재전송한 세그먼트를 확인하는 새 ACK가 오면 cwnd를 ssthresh로 되돌리고(deflate) 혼잡 회피를 이어 간다.
+
 ---
 
 ## 4. cwnd의 톱니 그래프
@@ -119,6 +124,10 @@ cwnd (MSS)
 4. 다시 48에서 이번에는 타임아웃(RTO)을 만났다. ssthresh는 절반인 24가 되고, cwnd는 1 MSS로 떨어진다. 1, 2, 4, 8, 16으로 Slow Start를 다시 하다가 ssthresh 24에 닿으면 혼잡 회피로 넘어간다.
 
 손실이 없다면 cwnd는 한계까지 올라갔다가 손실에서 내려오는 톱니(sawtooth) 모양을 반복한다. 즉 손실 기반 알고리즘은 **한계를 넘어 봐야 한계를 안다.**
+
+아래 위젯은 같은 예시를 실제 증가 속도(혼잡 회피에서 RTT당 +1)로 그린다. 그래서 32에서 48까지 16 라운드가 걸려, 3 dup ACK는 19라운드에, RTO는 44라운드에 찍혀 있다. 그래프를 누르면 그 라운드에 손실을 찍거나 지울 수 있고, 초기 cwnd와 ssthresh, 알고리즘을 바꾸면 반응이 어떻게 달라지는지 볼 수 있다. Tahoe는 3 dup ACK에도 cwnd를 1로 되돌리던, 빠른 복구 이전의 동작이다.
+
+<CwndGraph client:visible initialPreset="article" />
 
 ---
 
@@ -181,6 +190,10 @@ BBR은 전송률을 BDP 근처로 유지한다. 파이프를 꽉 채우되 큐�
 BBR: 전송률을 BDP 근처로 유지
   파이프(BDP) + 큐 거의 비어 있음 -> 지연 작음
 ```
+
+같은 위젯으로 세 방식을 겹쳐 볼 수 있다. 「CUBIC과 Reno」는 같은 손실에서 CUBIC이 30%만 줄이고 W_max 근처에서 평평해졌다가 다시 오르는 모양을, 「BBR 개념과 CUBIC」은 BBR이 손실에 반응하지 않고 BDP 근처를 오가는 모양을 보여 준다. CUBIC은 RFC 9438의 식을 RTT 단위로 근사했고, BBR은 단계 전환만 그린 개념 모형이다.
+
+<CwndGraph client:visible initialPreset="cubic" />
 
 ---
 
@@ -245,6 +258,7 @@ Linux는 기본적으로 한동안 쉰 연결의 cwnd를 줄인다(`tcp_slow_sta
 
 - [Jacobson, Congestion Avoidance and Control (SIGCOMM '88)](https://www.cs.princeton.edu/courses/archive/fall17/cos561/papers/TCP88.pdf)
 - [RFC 5681 - TCP Congestion Control](https://www.rfc-editor.org/rfc/rfc5681)
+- [RFC 5681 3.2절 - Fast Retransmit/Fast Recovery](https://www.rfc-editor.org/rfc/rfc5681#section-3.2)
 - [RFC 6928 - Increasing TCP's Initial Window](https://www.rfc-editor.org/rfc/rfc6928)
 - [RFC 9438 - CUBIC for Fast and Long-Distance Networks](https://www.rfc-editor.org/rfc/rfc9438)
 - [RFC 3649 - HighSpeed TCP for Large Congestion Windows](https://www.rfc-editor.org/rfc/rfc3649) (5절 표준 TCP 응답 함수 $w = 1.2/\sqrt{p}$)

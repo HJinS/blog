@@ -110,8 +110,10 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
   - `src/components/interactive/dns-ndots/DnsNdotsCalculator.tsx`: `initialPreset`(`external`, `same-ns`, `other-ns`, `node-search`, `dnsPresets.ts` 참고)을 받습니다. 사용 예: `cluster-dns-ndots-coredns.mdx`
   - `src/components/interactive/timeline/`: 시간축 타임라인. 여러 컴포넌트가 병렬로 움직이는 과정을 초 단위로 보여 줍니다. 아래 "타임라인에 시나리오 추가" 참고. 사용 예: `pod-graceful-termination.mdx`(`graceful-termination/TerminationTimeline`), `probes-startup-liveness-readiness.mdx`(`probes/ProbeTimeline`), `node-heartbeat-lease-notready.mdx`(`node-heartbeat/NodeHeartbeatTimeline`). 세 위젯 모두 `initialPreset`으로 첫 예시를 고를 수 있습니다.
   - `src/components/interactive/k8s-board/`: 쿠버네티스 클러스터 보드. 글마다 시나리오만 다르고 그리는 쪽은 같습니다. 아래 "클러스터 보드에 시나리오 추가" 참고. 사용 예: `deployment-rolling-update.mdx`(`rolling-update/RollingUpdateBoard`), `kube-scheduler-scheduling-cycle.mdx`(`scheduler/SchedulerBoard`, `initialPreset`: `article`, `lab`, `greedy`), `pdb-eviction-drain.mdx`(`pdb-drain/PdbDrainBoard`), `hpa-algorithm.mdx`(`hpa/HpaBoard`, `initialPreset`: `lab`, `ratio`, `tolerance`, `stabilize`)
+  - `src/components/interactive/tcp-cwnd/CwndGraph.tsx`: RTT(라운드)마다 cwnd와 ssthresh를 SVG 선 그래프로 그립니다. 알고리즘은 Tahoe, Reno(RFC 5681), CUBIC(RFC 9438을 RTT 단위로 근사), BBR(v1 단계 전환만 그린 개념 모형)이고, 다른 알고리즘을 점선으로 겹쳐 볼 수 있습니다. 손실(3 dup ACK, RTO)은 그래프 클릭, 버튼, 키보드(D, R, Delete)로 찍고 지웁니다. `initialPreset`: `article`(4절 예시), `tahoe`, `cubic`, `bbr`(`cwndPresets.ts` 참고). 사용 예: `tcp-congestion-control.mdx` 4절, 6절
+  - `src/components/interactive/hash-ring/HashRingVisualizer.tsx`: 일관된 해싱 링. 서버(가상 노드 포함)와 키를 원 위에 놓고, 서버 추가·제거나 가상 노드 수 변경 때 이동한 키, 서버별 부하, `hash % N`과의 이동 비율 비교, bounded loads 상한을 보여 줍니다. 해시는 FNV-1a 32비트 뒤에 MurmurHash3 fmix32를 씁니다(FNV-1a만 쓰면 `A#0`, `A#1`처럼 비슷한 문자열이 원 위에 몰립니다). `initialPreset`: `modulo`, `ring`, `bounded`(`hashRingPresets.ts` 참고). 사용 예: `consistent-hashing.mdx` 1절, 3절, 7절
 - 상태 계산은 UI와 분리된 순수 함수 모델(`*Model.ts`)에 두고, 옆에 `*.test.ts`로 vitest 단위 테스트를 둡니다. `pnpm test`로 실행합니다.
-- 단계 재생(처음/이전/자동 재생/다음/끝)은 `src/components/interactive/useStepPlayer.ts`, 카드 이동 애니메이션은 `useFlipAnimation.ts`를 함께 씁니다.
+- 단계 재생(처음/이전/자동 재생/다음/끝)은 `src/components/interactive/useStepPlayer.ts`와 그 버튼 묶음인 `controls.tsx`의 `StepButtons`, 카드 이동 애니메이션은 `useFlipAnimation.ts`를 함께 씁니다. SVG 차트를 실제 폭으로 그리려면 `useElementWidth.ts`로 칸의 폭을 잽니다.
 
 ### 클러스터 보드에 시나리오 추가
 
