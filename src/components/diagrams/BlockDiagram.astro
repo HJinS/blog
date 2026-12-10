@@ -2,21 +2,28 @@
 /**
  * Static structure diagram (no client JS): boxes, framed groups and rows of
  * boxes stacked top to bottom, with labelled arrows between neighbours. Rows
- * wrap on narrow screens. See NOTE.md for usage.
+ * wrap on narrow screens. Connections between boxes that are not neighbours
+ * are listed inside both boxes. See NOTE.md for usage.
  */
-import { resolveBlocks, type BlockItem } from "./blockModel";
+import {
+  resolveBlocks,
+  type BlockConnection,
+  type BlockItem,
+} from "./blockModel";
 import BlockList from "./BlockList.astro";
 
 type Props = {
   items: readonly BlockItem[];
+  /** Edges between box ids that are not neighbours, listed in both boxes. */
+  connections?: readonly BlockConnection[];
   /** Short text under the diagram. */
   caption?: string;
   /** Accessible name of the diagram when there is no caption. */
   label?: string;
 };
 
-const { items, caption, label } = Astro.props;
-const resolved = resolveBlocks(items);
+const { items, connections, caption, label } = Astro.props;
+const resolved = resolveBlocks(items, connections);
 ---
 
 <figure

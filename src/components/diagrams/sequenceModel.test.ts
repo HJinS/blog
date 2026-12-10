@@ -184,4 +184,17 @@ describe("resolveSequence", () => {
       ])
     ).toThrow("cannot be nested");
   });
+  test("marks a lost message and rejects a lost self message", () => {
+    const { rows } = resolveSequence(participants, [
+      { from: "B", to: "C", text: "응답 없음", reply: true, lost: true },
+      { from: "C", to: "A", text: "PREPARE" },
+    ]);
+    expect(rows[0]).toMatchObject({ lost: true, direction: "left" });
+    expect(rows[1]).toMatchObject({ lost: false });
+    expect(() =>
+      resolveSequence(participants, [
+        { from: "A", to: "A", text: "x", lost: true },
+      ])
+    ).toThrow('self message "x" cannot be lost');
+  });
 });

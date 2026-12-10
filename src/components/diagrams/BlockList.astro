@@ -100,6 +100,36 @@ const TAG_TONE: Record<BlockTone, string> = {
                     ))}
                   </ul>
                 )}
+                {cell.connections.length > 0 && (
+                  <ul class="m-0 mt-1.5 flex list-none flex-col gap-1 p-0 text-xs leading-snug">
+                    {cell.connections.map(connection => (
+                      <li class="flex min-w-0 items-start gap-1">
+                        <span
+                          class="text-muted-foreground shrink-0"
+                          aria-hidden="true"
+                        >
+                          {connection.direction === "out" ? "→" : "←"}
+                        </span>
+                        <span
+                          class={`border-border bg-background min-w-0 rounded border px-1.5 py-px break-keep ${connection.dashed ? "border-dashed" : ""}`}
+                        >
+                          <span class="sr-only">
+                            {connection.direction === "out"
+                              ? "연결 보냄:"
+                              : "연결 받음:"}
+                          </span>
+                          <span class="font-semibold">{connection.other}</span>
+                          {connection.label && (
+                            <span class="text-muted-foreground">
+                              {" "}
+                              {connection.label}
+                            </span>
+                          )}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )
           )}

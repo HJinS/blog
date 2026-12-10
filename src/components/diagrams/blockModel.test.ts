@@ -34,6 +34,7 @@ describe("resolveBlocks", () => {
       detail: "메시지 전송",
       lines: [],
       tone: "default",
+      connections: [],
     });
     expect(link).toEqual({
       kind: "link",
@@ -60,6 +61,7 @@ describe("resolveBlocks", () => {
         tag: "Leader",
         lines: [],
         tone: "accent",
+        connections: [],
       },
       {
         kind: "node",
@@ -67,6 +69,7 @@ describe("resolveBlocks", () => {
         tag: "Follower",
         lines: [],
         tone: "muted",
+        connections: [],
       },
     ]);
     expect(metadata).toMatchObject({ dashed: true, direction: "up" });
@@ -96,5 +99,87 @@ describe("resolveBlocks", () => {
         { title: "d" },
       ])
     ).toThrow('link "b" must sit between two blocks');
+  });
+});
+
+describe("resolveBlocks with connections", () => {
+  const control: BlockItem[] = [
+    {
+      row: [
+        { id: "kubectl", title: "kubectl" },
+        { id: "kubelet", title: "kubelet" },
+      ],
+    },
+    { link: "API 호출" },
+    { group: "컨트롤 플레인", items: [{ id: "api", title: "kube-apiserver" }] },
+  ];
+
+  test("lists a connection on both ends, outgoing first", () => {
+    const [row, , plane] = resolveBlocks(control, [
+      { from: "api", to: "kubelet", label: "logs, exec", dashed: true },
+      { from: "kubectl", to: "api" },
+    ]);
+    if (row.kind !== "row" || plane.kind !== "group") {
+      throw new Error("expected a row and a group");
+    }
+    const [kubectl, kubelet] = row.cells;
+    const [api] = plane.items;
+    expect(kubelet).toMatchObject({
+      id: "kubelet",
+      connections: [
+        {
+          direction: "in",
+          other: "kube-apiserver",
+          label: "logs, exec",
+          dashed: true,
+        },
+      ],
+    });
+    expect(kubectl).toMatchObject({
+      connections: [
+        { direction: "out", other: "kube-apiserver", dashed: false },
+      ],
+    });
+    expect(api).toMatchObject({
+      connections: [
+        {
+          direction: "out",
+          other: "kubelet",
+          label: "logs, exec",
+          dashed: true,
+        },
+        { direction: "in", other: "kubectl", dashed: false },
+      ],
+    });
+  });
+
+  test("gives nodes without connections an empty list", () => {
+    const [node] = resolveBlocks([{ title: "etcd" }]);
+    expect(node).toMatchObject({ connections: [] });
+  });
+
+  test("rejects duplicate ids", () => {
+    expect(() =>
+      resolveBlocks([
+        {
+          row: [
+            { id: "a", title: "1" },
+            { id: "a", title: "2" },
+          ],
+        },
+      ])
+    ).toThrow('duplicate block id "a"');
+  });
+
+  test("rejects a connection to an unknown id or to itself", () => {
+    expect(() => resolveBlocks(control, [{ from: "api", to: "etcd" }])).toThrow(
+      'connection to unknown block "etcd"'
+    );
+    expect(() => resolveBlocks(control, [{ from: "nope", to: "api" }])).toThrow(
+      'connection from unknown block "nope"'
+    );
+    expect(() => resolveBlocks(control, [{ from: "api", to: "api" }])).toThrow(
+      'connection from "api" to itself'
+    );
   });
 });
