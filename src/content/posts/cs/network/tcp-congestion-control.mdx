@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T05:34:00.000Z
+modDatetime: 2026-12-10T11:01:00.000Z
 title: TCP 혼잡 제어 - Slow Start, AIMD, CUBIC, BBR
 featured: false
 draft: false
@@ -11,6 +12,8 @@ tags:
 description: 송신자가 네트워크 상태를 모른 채 cwnd를 키우고 줄이는 원리를 Slow Start, AIMD, CUBIC, BBR 순서로 따라가며, 긴 RTT 경로에서 처리량이 안 나오는 이유를 이해한다.
 order: 5
 ---
+
+import CwndGraph from "@/components/interactive/tcp-cwnd/CwndGraph";
 
 ## 개요
 
@@ -120,6 +123,10 @@ cwnd (MSS)
 
 손실이 없다면 cwnd는 한계까지 올라갔다가 손실에서 내려오는 톱니(sawtooth) 모양을 반복한다. 즉 손실 기반 알고리즘은 **한계를 넘어 봐야 한계를 안다.**
 
+아래 위젯은 같은 예시를 실제 증가 속도(혼잡 회피에서 RTT당 +1)로 그린다. 그래서 32에서 48까지 16 라운드가 걸려, 3 dup ACK는 19라운드에, RTO는 44라운드에 찍혀 있다. 그래프를 누르면 그 라운드에 손실을 찍거나 지울 수 있고, 초기 cwnd와 ssthresh, 알고리즘을 바꾸면 반응이 어떻게 달라지는지 볼 수 있다. Tahoe는 3 dup ACK에도 cwnd를 1로 되돌리던, 빠른 복구 이전의 동작이다.
+
+<CwndGraph client:visible initialPreset="article" />
+
 ---
 
 ## 5. 왜 하필 AIMD인가
@@ -181,6 +188,10 @@ BBR은 전송률을 BDP 근처로 유지한다. 파이프를 꽉 채우되 큐�
 BBR: 전송률을 BDP 근처로 유지
   파이프(BDP) + 큐 거의 비어 있음 -> 지연 작음
 ```
+
+같은 위젯으로 세 방식을 겹쳐 볼 수 있다. 「CUBIC과 Reno」는 같은 손실에서 CUBIC이 30%만 줄이고 W_max 근처에서 평평해졌다가 다시 오르는 모양을, 「BBR 개념과 CUBIC」은 BBR이 손실에 반응하지 않고 BDP 근처를 오가는 모양을 보여 준다. CUBIC은 RFC 9438의 식을 RTT 단위로 근사했고, BBR은 단계 전환만 그린 개념 모형이다.
+
+<CwndGraph client:visible initialPreset="cubic" />
 
 ---
 
