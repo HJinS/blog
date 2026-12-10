@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:31:00.000Z
+modDatetime: 2026-12-10T07:45:00.000Z
 title: "클러스터 DNS, ndots:5와 CoreDNS가 만드는 쿼리 증폭"
 featured: false
 draft: false
@@ -12,6 +13,8 @@ tags:
 description: Pod의 resolv.conf가 만들어지는 과정부터 ndots:5의 검색 도메인 증폭, CoreDNS 처리 경로, 5초 지연과 DNS 장애의 연쇄까지 한 흐름으로 따라간다.
 order: 24
 ---
+
+import DnsNdotsCalculator from "@/components/interactive/dns-ndots/DnsNdotsCalculator";
 
 ## 개요
 
@@ -111,6 +114,10 @@ kubectl -n lab-dns exec net -- sh -c '
 ```
 
 관찰 포인트는 `api.example.com.lab-dns.svc.cluster.local.`처럼 같은 이름에 접미사가 붙은 질의가 연달아 나오고, 각각에 NXDomain 응답이 따른다는 것이다. 이름을 `api.example.com.`으로 바꾸면 A와 AAAA 한 쌍만 보인다. 외부 인터넷이 막혀 있으면 마지막 질의는 실패하지만 증폭은 똑같이 관찰된다.
+
+아래 계산기는 이름과 resolv.conf 설정을 넣으면 실제로 나가는 질의 순서와 각 질의의 응답을 보여 준다. 외부 도메인, 같은 네임스페이스와 다른 네임스페이스의 Service를 예시로 불러올 수 있고, 아래쪽 표에서 ndots를 낮추거나 끝에 점을 붙였을 때 패킷 수가 어떻게 줄어드는지 바로 비교할 수 있다.
+
+<DnsNdotsCalculator client:visible initialPreset="external" />
 
 ## 3. 서버 쪽: CoreDNS는 무엇을 직접 답하나
 

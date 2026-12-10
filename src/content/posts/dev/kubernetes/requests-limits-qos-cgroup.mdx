@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:24:00.000Z
+modDatetime: 2026-12-10T07:45:00.000Z
 title: requests와 limits, QoS 클래스, cgroup
 featured: false
 draft: false
@@ -12,6 +13,8 @@ tags:
 description: requests와 limits 네 숫자가 스케줄러, kubelet, 커널을 거치며 QoS 클래스, cgroup 설정, OOM 점수로 바뀌는 과정을 따라간다.
 order: 18
 ---
+
+import QosCalculator from "@/components/interactive/qos/QosCalculator";
 
 ## 개요
 
@@ -130,6 +133,10 @@ $$
 $$
 
 노드 메모리 8GiB에서 requests 64Mi인 컨테이너는 $1000 - 1000 \times 64 / 8192 \approx 993$이다. requests가 클수록 숫자가 작아져 덜 먼저 죽는다. `system-node-critical` 우선순위 Pod의 컨테이너는 클래스와 무관하게 -997이다(공식 문서 기준). 원문 기준으로 kubelet 같은 노드 데몬은 -999이고, Pod의 sandbox(pause) 컨테이너는 -998이다.
+
+아래 계산기는 컨테이너별 requests와 limits를 넣으면 2절의 QoS 판정 규칙, 이 절의 cgroup 값과 oom_score_adj를 한 번에 보여 준다. 1절의 예시와 8절의 조합을 버튼으로 불러올 수 있고, init 컨테이너를 추가하거나 값을 지워 클래스가 바뀌는 지점을 확인할 수 있다.
+
+<QosCalculator client:visible initialPreset="article" />
 
 ## 5. CPU limit: 죽이지 않고 멈춘다
 
