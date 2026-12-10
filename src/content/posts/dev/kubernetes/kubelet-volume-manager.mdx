@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:27:00.000Z
+modDatetime: 2026-12-10T13:08:00.000Z
 title: "Pod 볼륨이 노드 디렉터리가 되기까지: kubelet volume manager와 emptyDir, projected"
 featured: false
 draft: false
@@ -12,6 +13,10 @@ tags:
 description: kubelet volume manager가 DSW와 ASW를 비교하는 조정 루프로 emptyDir와 projected 볼륨을 노드 디렉터리와 tmpfs로 만들고 지우는 과정을 설명한다.
 order: 21
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 
 ## 개요
 
@@ -61,19 +66,43 @@ Pod 이름과 UID는 예시다. 두 컨테이너가 보는 것은 같은 노드 
 
 이는 컨트롤 플레인의 spec과 status 구조를 노드 안에서 작게 반복한 것이다. 장부를 갱신하는 일꾼도 둘이다. DSW populator가 kubelet의 Pod 목록을 훑어 DSW를 채우고, reconciler가 DSW와 ASW의 차이를 실행한다. 확인한 소스에서 두 루프의 주기는 모두 100ms다.
 
-```mermaid
-flowchart TD
-    A[kubelet Pod list] --> B[DSW populator 100ms loop]
-    B --> C[(DSW should be mounted)]
-    D[(ASW actually mounted)] --> E{reconciler compare}
-    C --> E
-    E -->|in DSW only| F[SetUp: mount volume]
-    E -->|in ASW only| G[TearDown: unmount and delete]
-    F --> D
-    G --> D
-    F -.->|failure| H[retry with exponential backoff]
-    H -.-> E
-```
+<FlowSteps
+  label="DSW와 ASW를 비교하는 volume manager 조정 루프"
+  steps={[
+    { title: "kubelet Pod 목록" },
+    { title: "DSW populator", detail: "100ms 루프" },
+    { title: "DSW", detail: "마운트돼야 하는 것" },
+    {
+      id: "compare",
+      title: "reconciler 비교",
+      branches: [
+        { label: "DSW에만 있음" },
+        { label: "ASW에만 있음", goto: "teardown" },
+      ],
+    },
+    {
+      title: "SetUp: 볼륨 마운트",
+      kind: "step",
+      branches: [
+        { goto: "asw" },
+        { label: "실패", goto: "retry", tone: "danger" },
+      ],
+    },
+    { id: "teardown", title: "TearDown: 언마운트와 삭제" },
+    {
+      id: "asw",
+      title: "ASW",
+      detail: "실제로 마운트된 것",
+      branches: [{ goto: "compare" }],
+    },
+    {
+      id: "retry",
+      title: "지수 백오프로 재시도",
+      tone: "muted",
+      branches: [{ goto: "compare" }],
+    },
+  ]}
+/>
 
 이 구조가 주기 루프인 이유는 level-triggered 설계 때문이다. 이벤트를 놓치거나 kubelet이 재시작돼도 "지금의 Pod 목록"만 다시 보면 장부가 복원된다. 실패한 작업은 지수 백오프로 재시도되므로 원인이 사라지면 저절로 진행된다. 이 패턴은 [컨트롤러와 informer, workqueue](/posts/dev/kubernetes/controller-informer-workqueue/)에서 본 조정 루프와 같다.
 
@@ -83,22 +112,30 @@ attach가 필요한 볼륨(CSI 블록 디스크 등)은 kube-controller-manager�
 
 스케줄러가 `spec.nodeName`을 쓰면 그 노드의 kubelet이 Pod를 받는다. pod worker(Pod별 동기화 루프)는 컨테이너를 만들기 전에 먼저 볼륨을 기다린다. 소스에서 확인한 값은 이렇다. pod worker는 `WaitForAttachAndMount`에서 ASW를 300ms 간격으로 확인하고, 최대 2분 3초(`2*time.Minute + 3*time.Second`)를 기다린다.
 
-```mermaid
-sequenceDiagram
-    participant P as pod worker
-    participant S as DSW populator
-    participant R as reconciler
-    participant V as volume plugin
-    participant C as container runtime
-    S->>S: scan kubelet Pod list every 100ms
-    S->>R: DSW updated with Pod volumes
-    R->>V: SetUp for each volume
-    V-->>R: directory or tmpfs ready
-    R->>R: record in ASW
-    P->>P: poll ASW every 300ms
-    P->>C: CreateContainer with Mount list
-    C->>C: bind mount host path to container path
-```
+<SequenceTimeline
+  label="볼륨이 마운트된 뒤에야 컨테이너가 만들어지는 순서"
+  participants={[
+    { id: "P", label: "pod worker" },
+    { id: "S", label: "DSW populator" },
+    { id: "R", label: "reconciler" },
+    { id: "V", label: "볼륨 플러그인" },
+    { id: "C", label: "컨테이너 런타임" },
+  ]}
+  items={[
+    { from: "S", to: "S", text: "kubelet Pod 목록을 100ms마다 훑음" },
+    { from: "S", to: "R", text: "Pod 볼륨으로 DSW 갱신" },
+    { from: "R", to: "V", text: "볼륨마다 SetUp" },
+    { from: "V", to: "R", text: "디렉터리나 tmpfs 준비됨", reply: true },
+    { from: "R", to: "R", text: "ASW에 기록" },
+    { from: "P", to: "P", text: "ASW를 300ms마다 확인" },
+    { from: "P", to: "C", text: "CreateContainer (Mount 목록 포함)" },
+    {
+      from: "C",
+      to: "C",
+      text: "호스트 경로를 컨테이너 경로에 bind mount",
+    },
+  ]}
+/>
 
 시간을 넘기면 이번 동기화를 실패로 끝내 이벤트를 남기고 다음 동기화에서 다시 기다린다. 성공은 ASW라는 메모리 장부를 갱신할 뿐 API 오브젝트를 바꾸지 않으므로 성공 이벤트는 따로 없다.
 
@@ -203,16 +240,32 @@ proj/
 
 Pod가 몇 분째 `ContainerCreating`일 때 볼륨이 원인인지는 이벤트에서 드러난다. 없는 ConfigMap `missing-cm`을 볼륨으로 참조하는 Pod `mount-fail`을 따라가 보자.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Scheduled
-    Scheduled --> SetUpFailed: configmap not found
-    SetUpFailed --> SetUpFailed: retry with backoff
-    SetUpFailed --> WaitTimeout: wait ends after 2m3s
-    WaitTimeout --> SetUpFailed: next sync waits again
-    SetUpFailed --> ContainerCreated: ConfigMap created and SetUp succeeds
-    ContainerCreated --> [*]
-```
+<StateDiagram
+  label="없는 ConfigMap을 마운트하려는 Pod의 상태 변화"
+  states={[
+    { id: "Scheduled" },
+    { id: "SetUpFailed", tone: "danger" },
+    { id: "WaitTimeout", tone: "muted" },
+    { id: "ContainerCreated", tone: "accent" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "Scheduled" },
+    { from: "Scheduled", to: "SetUpFailed", label: "ConfigMap을 찾지 못함" },
+    { from: "SetUpFailed", to: "SetUpFailed", label: "백오프 후 재시도" },
+    { from: "SetUpFailed", to: "WaitTimeout", label: "2m3s 뒤 대기 종료" },
+    {
+      from: "WaitTimeout",
+      to: "SetUpFailed",
+      label: "다음 동기화에서 다시 대기",
+    },
+    {
+      from: "SetUpFailed",
+      to: "ContainerCreated",
+      label: "ConfigMap이 생기고 SetUp 성공",
+    },
+    { from: "ContainerCreated", to: "[*]" },
+  ]}
+/>
 
 SetUp이 실패하면 `FailedMount` 이벤트가 남고, pod worker는 마운트 대기에 걸려 있어서 런타임 호출 자체가 일어나지 않는다. 원문 실습에서 `crictl pods`로 보면 sandbox조차 없었고, 이벤트에는 `Pulling`과 `Created` 없이 `FailedMount`만 반복됐다. 약 2분마다 "unmounted volumes"를 알리는 FailedMount가 하나 더 붙는다. ConfigMap을 만들면 reconciler가 재시도하다 성공해서 아무것도 재시작하지 않아도 Pod가 진행한다. `optional: true`로 선언했다면 빈 볼륨으로 바로 진행한다.
 

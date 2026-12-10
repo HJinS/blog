@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:26:00.000Z
+modDatetime: 2026-12-10T13:10:00.000Z
 title: "PV/PVC 바인딩과 WaitForFirstConsumer: 볼륨 위치를 스케줄링에 합류시키기"
 featured: false
 draft: false
@@ -12,6 +13,10 @@ tags:
 description: PV와 PVC가 서로를 가리키며 묶이는 과정, 동적 프로비저닝, 그리고 WaitForFirstConsumer가 볼륨 위치를 스케줄러 결정에 합류시키는 순서를 따라간다.
 order: 20
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 
 ## 개요
 
@@ -66,14 +71,25 @@ PVC .spec.volumeName -> name of the PV
 
 두 오브젝트를 한 번에 원자적으로 갱신할 수는 없으므로, 양쪽을 따로 기록하는 2단계 바인딩으로 일관성을 맞춘다. 한쪽만 기록된 중간 상태는 컨트롤러가 다시 읽고 이어서 완성할 수 있다.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Available: PV created
-    Available --> Bound: claimRef and volumeName written
-    Bound --> Released: PVC deleted
-    Released --> Available: admin clears claimRef
-    Released --> [*]: reclaimPolicy Delete removes storage
-```
+<StateDiagram
+  label="PV의 상태 변화"
+  states={[
+    { id: "Available" },
+    { id: "Bound", tone: "accent" },
+    { id: "Released", tone: "muted" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "Available", label: "PV 생성" },
+    { from: "Available", to: "Bound", label: "claimRef와 volumeName 기록" },
+    { from: "Bound", to: "Released", label: "PVC 삭제" },
+    { from: "Released", to: "Available", label: "관리자가 claimRef를 비움" },
+    {
+      from: "Released",
+      to: "[*]",
+      label: "reclaimPolicy Delete가 저장소 삭제",
+    },
+  ]}
+/>
 
 바인딩은 1:1 배타적이다. 100Gi PV에 10Gi PVC가 붙으면 나머지 90Gi는 다른 PVC가 쓸 수 없다. 정적 프로비저닝의 낭비가 여기서 나온다.
 
@@ -83,16 +99,26 @@ stateDiagram-v2
 
 맞는 PV가 없고 PVC의 StorageClass에 provisioner가 있으면 프로비저너가 실제 볼륨을 만들고 PV 오브젝트를 생성한다. CSI라면 external-provisioner 사이드카가 CSI 드라이버의 `CreateVolume`을 호출한다. 생성된 PV는 StorageClass의 `reclaimPolicy`를 물려받고, 지정하지 않으면 기본값은 `Delete`다.
 
-```mermaid
-flowchart TD
-    A[PVC created] --> B{Matching Available PV?}
-    B -- yes --> C[PV controller writes claimRef and volumeName]
-    B -- no --> D{StorageClass has provisioner?}
-    D -- yes --> E[Provisioner creates volume and PV]
-    E --> C
-    D -- no --> F[PVC stays Pending]
-    C --> G[PVC Bound]
-```
+<FlowSteps
+  label="PVC가 정적 PV나 동적 프로비저닝으로 Bound가 되는 흐름"
+  steps={[
+    { title: "PVC 생성" },
+    {
+      title: "맞는 Available PV가 있는가?",
+      branches: [{ label: "아니오" }, { label: "예", goto: "bind" }],
+    },
+    {
+      title: "StorageClass에 provisioner가 있는가?",
+      branches: [
+        { label: "예" },
+        { label: "아니오", result: "PVC가 Pending에 머묾", tone: "danger" },
+      ],
+    },
+    { title: "프로비저너가 볼륨과 PV 생성" },
+    { id: "bind", title: "PV 컨트롤러가 claimRef와 volumeName 기록" },
+    { title: "PVC Bound", tone: "accent" },
+  ]}
+/>
 
 kind 클러스터에는 기본 StorageClass `standard`(provisioner `rancher.io/local-path`)가 들어 있다. 이 프로비저너는 노드의 디렉터리를 볼륨으로 내주므로 볼륨이 특정 노드에 묶인다. 위치가 있는 저장소를 실험하기에 알맞다. 클러스터 준비는 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를 따른다.
 
@@ -128,24 +154,32 @@ PVC를 쓰는 Pod가 생기면 스케줄러의 `VolumeBinding` 플러그인이 �
 
 노드가 정해지면 Reserve에서 PreBind로 넘어가며, PVC에 `volume.kubernetes.io/selected-node` 어노테이션을 단다. 프로비저너는 그 노드에서 접근 가능한 위치에 볼륨을 만들고, 스케줄러는 바인딩이 끝나기를 기다린 뒤에야 Pod를 Bind한다.
 
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant API as API server
-    participant S as Scheduler
-    participant P as Provisioner
-    participant K as kubelet on node-b
-    U->>API: create PVC (Pending)
-    U->>API: create Pod
-    S->>API: watch unscheduled Pod
-    Note over S: Filter and Score with volume check
-    S->>API: PVC annotation selected-node=node-b
-    P->>API: watch PVC with selected-node
-    P->>API: create volume, PV with nodeAffinity, PVC Bound
-    S->>API: PreBind done, Bind Pod to node-b
-    K->>API: watch nodeName=node-b
-    Note over K: attach and mount, then start containers
-```
+<SequenceTimeline
+  label="WaitForFirstConsumer에서 스케줄러가 볼륨 위치를 정하는 순서"
+  participants={[
+    { id: "U", label: "사용자" },
+    { id: "API", label: "API 서버" },
+    { id: "S", label: "스케줄러" },
+    { id: "P", label: "프로비저너" },
+    { id: "K", label: "kubelet", detail: "node-b" },
+  ]}
+  items={[
+    { from: "U", to: "API", text: "PVC 생성 (Pending)" },
+    { from: "U", to: "API", text: "Pod 생성" },
+    { from: "S", to: "API", text: "스케줄되지 않은 Pod watch" },
+    { note: "볼륨 검사를 포함한 Filter와 Score", over: "S" },
+    { from: "S", to: "API", text: "PVC 어노테이션 selected-node=node-b" },
+    { from: "P", to: "API", text: "selected-node가 붙은 PVC watch" },
+    {
+      from: "P",
+      to: "API",
+      text: "볼륨, nodeAffinity가 있는 PV 생성, PVC Bound",
+    },
+    { from: "S", to: "API", text: "PreBind 완료, Pod를 node-b에 Bind" },
+    { from: "K", to: "API", text: "nodeName=node-b watch" },
+    { note: "attach와 mount 후 컨테이너 시작", over: "K" },
+  ]}
+/>
 
 핵심은 볼륨 위치가 리소스, affinity, taint와 한 번에 결정된다는 점이다. `Immediate`였다면 프로비저닝이 맨 앞에서 끝나 버려, Pod가 갈 수 없는 위치에 볼륨이 생길 수 있다.
 

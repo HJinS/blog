@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:03:00.000Z
+modDatetime: 2026-12-10T13:08:00.000Z
 title: "쿠버네티스 전체 지도: 컴포넌트와 선언형 모델"
 featured: false
 draft: false
@@ -11,6 +12,10 @@ tags:
 description: 쿠버네티스 컴포넌트가 kube-apiserver를 중심으로 어떻게 나뉘고, spec과 status를 맞추는 선언형 모델 위에서 Deployment 하나가 Pod로 뜨기까지 어떤 순서로 일이 넘어가는지 한 장의 지도로 정리한다.
 order: 1
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
 
 ## 개요
 
@@ -118,16 +123,32 @@ kubectl -n kube-system get pods
 
 쿠버네티스는 이 문제를 hub-and-spoke 구조로 푼다. hub-and-spoke는 바퀴의 축(hub) 하나에 바큇살(spoke)이 모두 모이듯, 모든 참여자가 중심 하나에만 연결하는 구조다. 쿠버네티스에서 그 중심이 kube-apiserver다. 공식 문서의 표현으로는 노드와 노드 위 Pod의 모든 API 사용이 API 서버에서 끝난다. 다른 컨트롤 플레인 컴포넌트는 원격 서비스를 노출하도록 설계되지 않았다.
 
-```mermaid
-flowchart LR
-  U[kubectl] --> API[kube-apiserver]
-  CM[kube-controller-manager] --> API
-  S[kube-scheduler] --> API
-  K[kubelet] --> API
-  P[kube-proxy] --> API
-  API --> E[(etcd)]
-  API -. logs, exec, port-forward .-> K
-```
+<BlockDiagram
+  label="모든 컴포넌트가 kube-apiserver 하나에 연결되는 구조"
+  items={[
+    {
+      row: [
+        { title: "kubectl" },
+        { title: "kube-controller-manager" },
+        { title: "kube-scheduler" },
+        { id: "kubelet", title: "kubelet" },
+        { title: "kube-proxy" },
+      ],
+    },
+    { link: "" },
+    { id: "api", title: "kube-apiserver", tone: "accent" },
+    { link: "" },
+    { title: "etcd" },
+  ]}
+  connections={[
+    {
+      from: "api",
+      to: "kubelet",
+      label: "logs, exec, port-forward",
+      dashed: true,
+    },
+  ]}
+/>
 
 이 구조가 주는 성질은 세 가지다.
 
@@ -147,14 +168,18 @@ flowchart LR
 
 오브젝트는 이 두 가지를 따로 적는다. spec은 원하는 상태(desired state)이고, status는 관측된 현재 상태(current state)다. 공식 문서는 컨트롤러를 이렇게 정의한다. 컨트롤러는 적어도 하나의 리소스 종류를 추적하고, 그 오브젝트의 spec이 나타내는 원하는 상태에 현재 상태가 가까워지도록 만든다. 문서가 드는 비유는 온도 조절기다. 희망 온도를 설정하면 온도 조절기가 실제 온도를 보고 난방을 켜거나 끈다.
 
-```mermaid
-flowchart LR
-  W[watch objects] --> C[compare spec and status]
-  C -->|same| W
-  C -->|different| A[act via API]
-  A --> S[update status]
-  S --> W
-```
+<FlowSteps
+  label="spec과 status를 맞추는 조정 루프"
+  steps={[
+    { id: "watch", title: "오브젝트 watch" },
+    {
+      title: "spec과 status 비교",
+      branches: [{ label: "다름" }, { label: "같음", goto: "watch" }],
+    },
+    { title: "API로 조치" },
+    { title: "status 갱신", branches: [{ goto: "watch" }] },
+  ]}
+/>
 
 이 끝나지 않는 반복을 조정 루프(reconciliation loop) 또는 제어 루프(control loop)라고 부른다. 단계별로 보면 다음과 같다.
 
@@ -207,28 +232,41 @@ CRI(Container Runtime Interface)는 컨테이너 실행, CNI(Container Network I
 
 이제 지도 위에서 실제 요청 하나를 따라간다. `web`이라는 Deployment(replicas 3)를 `kubectl apply`로 만든 경우다. 시리즈의 다른 글은 대부분 이 여정의 한 구간을 확대해서 본다.
 
-```mermaid
-sequenceDiagram
-  participant U as kubectl
-  participant A as kube-apiserver
-  participant E as etcd
-  participant D as deployment controller
-  participant R as replicaset controller
-  participant S as kube-scheduler
-  participant K as kubelet
-  U->>A: apply Deployment web
-  A->>A: authn, authz, admission
-  A->>E: store Deployment
-  A-->>D: watch event
-  D->>A: create ReplicaSet web-HASH
-  A-->>R: watch event
-  R->>A: create 3 Pods, nodeName empty
-  A-->>S: watch event, unscheduled Pods
-  S->>A: binding, set nodeName
-  A-->>K: watch event, Pod on my node
-  K->>K: CRI run containers, runtime calls CNI
-  K->>A: update Pod status
-```
+<SequenceTimeline
+  label="Deployment 하나가 Pod로 뜨기까지"
+  participants={[
+    { id: "U", label: "kubectl" },
+    { id: "A", label: "kube-apiserver" },
+    { id: "E", label: "etcd" },
+    { id: "D", label: "deployment 컨트롤러" },
+    { id: "R", label: "replicaset 컨트롤러" },
+    { id: "S", label: "kube-scheduler" },
+    { id: "K", label: "kubelet" },
+  ]}
+  items={[
+    { from: "U", to: "A", text: "Deployment web apply" },
+    { from: "A", to: "A", text: "인증, 인가, 어드미션" },
+    { from: "A", to: "E", text: "Deployment 저장" },
+    { from: "A", to: "D", text: "watch 이벤트", reply: true },
+    { from: "D", to: "A", text: "ReplicaSet web-HASH 생성" },
+    { from: "A", to: "R", text: "watch 이벤트", reply: true },
+    { from: "R", to: "A", text: "Pod 3개 생성, nodeName 비어 있음" },
+    {
+      from: "A",
+      to: "S",
+      text: "watch 이벤트, 스케줄되지 않은 Pod",
+      reply: true,
+    },
+    { from: "S", to: "A", text: "binding, nodeName 설정" },
+    { from: "A", to: "K", text: "watch 이벤트, 내 노드의 Pod", reply: true },
+    {
+      from: "K",
+      to: "K",
+      text: "CRI로 컨테이너 실행, 런타임이 CNI 호출",
+    },
+    { from: "K", to: "A", text: "Pod status 갱신" },
+  ]}
+/>
 
 구간별로 보면 다음과 같다.
 

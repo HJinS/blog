@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:18:00.000Z
+modDatetime: 2026-12-10T13:08:00.000Z
 title: 네이티브 사이드카 컨테이너, 시작과 종료 순서
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: initContainers 안에 restartPolicy Always를 적은 네이티브 사이드카가 kubelet의 시작 순서, 종료 순서, Job 완료 판정을 어떻게 바꾸는지 정리한다.
 order: 13
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -68,18 +72,22 @@ spec:
 
 kubelet은 매 동기화마다 spec과 실제 컨테이너 상태를 비교해 "지금 시작할 다음 init 컨테이너"를 계산한다. 명령 큐가 아니라 현재 상태를 보고 정하므로 kubelet이 재시작돼도 이어서 진행한다.
 
-```mermaid
-sequenceDiagram
-    participant K as kubelet
-    participant R as containerd
-    K->>R: RunPodSandbox
-    K->>R: create and start setup
-    R-->>K: setup exit 0
-    K->>R: create and start log-shipper
-    Note over K: wait for started (startup probe)
-    K->>R: create and start app
-    Note over K,R: log-shipper and app run together
-```
+<SequenceTimeline
+  label="init 컨테이너와 사이드카의 시작 순서"
+  participants={[
+    { id: "K", label: "kubelet" },
+    { id: "R", label: "containerd" },
+  ]}
+  items={[
+    { from: "K", to: "R", text: "RunPodSandbox" },
+    { from: "K", to: "R", text: "setup 생성, 시작" },
+    { from: "R", to: "K", text: "setup exit 0", reply: true },
+    { from: "K", to: "R", text: "log-shipper 생성, 시작" },
+    { note: "started까지 대기 (startup probe)", over: "K" },
+    { from: "K", to: "R", text: "app 생성, 시작" },
+    { note: "log-shipper와 app이 함께 실행", over: ["K", "R"] },
+  ]}
+/>
 
 일반 init은 exit 0까지, 사이드카는 `started: true`까지만 기다린다. `started`는 startup probe가 있으면 그 성공 시점이고, 없으면 컨테이너 프로세스가 시작되고 postStart 훅이 끝난 시점이다(KEP-753 기준). 사이드카가 여러 개면 선언 순서대로 하나씩 밟는다. 이 과정은 `kubectl get pod`의 STATUS에서 `Init:0/2`, `Init:1/2`, `PodInitializing`, `Running`으로 보인다.
 
@@ -133,12 +141,15 @@ $$
 
 Pod가 끝났는지는 메인 컨테이너만 보고 정한다. 메인 컨테이너가 모두 끝나면 kubelet이 남은 사이드카를 종료시키고, 사이드카가 남아 있어도 Job 완료를 막지 않는다. 실습에서는 메인이 exit 0으로 끝난 Pod의 phase가 Succeeded가 되고, job 컨트롤러가 그 Pod를 보고 Job을 Complete로 처리한다.
 
-```mermaid
-flowchart LR
-    A[main container exits] --> B[kubelet stops sidecars]
-    B --> C[Pod phase Succeeded]
-    C --> D[job controller marks Job Complete]
-```
+<FlowSteps
+  label="메인 컨테이너가 끝나면 Job이 완료되는 순서"
+  steps={[
+    { title: "메인 컨테이너 종료" },
+    { title: "kubelet이 사이드카 종료" },
+    { title: "Pod phase Succeeded" },
+    { title: "job 컨트롤러가 Job을 Complete로 표시", tone: "accent" },
+  ]}
+/>
 
 일반 컨테이너로 넣은 사이드카는 "모든 컨테이너가 끝나야 Pod가 끝난다"는 규칙 때문에 Job을 끝내지 못했다. 실습에서 같은 작업을 두 방식으로 돌려 보면 차이가 바로 보인다.
 

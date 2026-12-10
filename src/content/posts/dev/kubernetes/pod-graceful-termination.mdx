@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:17:00.000Z
-modDatetime: 2026-12-10T09:53:00.000Z
+modDatetime: 2026-12-10T13:09:00.000Z
 title: "Pod graceful termination, 엔드포인트 제거와 SIGTERM은 병렬이다"
 featured: false
 draft: false
@@ -14,6 +14,8 @@ description: Pod 삭제 때 트래픽을 끊는 경로와 프로세스를 끄는
 order: 12
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 import TerminationTimeline from "@/components/interactive/timeline/graceful-termination/TerminationTimeline";
 
 ## 개요
@@ -24,12 +26,32 @@ import TerminationTimeline from "@/components/interactive/timeline/graceful-term
 
 이 글은 Pod를 이루는 기본 개념을 안다고 가정한다. 컴포넌트 전체 그림은 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를, Pod의 상태 변화는 [Pod 라이프사이클](/posts/dev/kubernetes/pod-lifecycle-phase-condition/)을, readiness가 엔드포인트에 미치는 영향은 [probe 글](/posts/dev/kubernetes/probes-startup-liveness-readiness/)을 먼저 보면 좋다. 실습에 쓰는 kind 클러스터 준비 방법도 [전체 지도 글](/posts/dev/kubernetes/kubernetes-architecture-overview/)에 있다.
 
-```mermaid
-flowchart LR
-  D[Pod 삭제 요청] --> A[API 서버가 삭제 의도 기록]
-  A --> K[kubelet 경로: preStop -> SIGTERM -> SIGKILL]
-  A --> E[엔드포인트 경로: EndpointSlice -> kube-proxy, Ingress, LB]
-```
+<FlowSteps
+  label="Pod 삭제가 두 경로로 나뉘는 흐름"
+  steps={[
+    { title: "Pod 삭제 요청" },
+    { title: "API 서버가 삭제 의도 기록" },
+    {
+      split: [
+        {
+          label: "kubelet 경로",
+          steps: [
+            { title: "preStop" },
+            { title: "SIGTERM" },
+            { title: "SIGKILL", tone: "danger" },
+          ],
+        },
+        {
+          label: "엔드포인트 경로",
+          steps: [
+            { title: "EndpointSlice" },
+            { title: "kube-proxy, Ingress, LB" },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 ## 1. 삭제는 객체를 지우는 일이 아니라 의도를 기록하는 일이다
 
@@ -53,26 +75,51 @@ kubectl get pod term-demo \
 
 공식 문서도 kubelet이 종료를 시작하는 것과 같은 시점에 컨트롤 플레인이 EndpointSlice에서 Pod를 뺄지 평가한다고 설명한다.
 
-```mermaid
-sequenceDiagram
-  participant U as kubectl
-  participant API as API 서버
-  participant KL as kubelet
-  participant EC as EndpointSlice 컨트롤러
-  participant PX as kube-proxy, Ingress, LB
-  U->>API: DELETE pod
-  API-->>API: deletionTimestamp, grace 기록
-  par kubelet 경로
-    API-->>KL: watch 이벤트
-    KL->>KL: preStop 실행
-    KL->>KL: SIGTERM 전송
-  and 엔드포인트 경로
-    API-->>EC: watch 이벤트
-    EC->>API: 엔드포인트 ready=false, terminating=true
-    API-->>PX: watch 이벤트
-    PX->>PX: 규칙과 백엔드 목록 갱신
-  end
-```
+<SequenceTimeline
+  label="kubelet 경로와 엔드포인트 경로가 병렬로 진행되는 순서"
+  participants={[
+    { id: "U", label: "kubectl" },
+    { id: "API", label: "API 서버" },
+    { id: "KL", label: "kubelet" },
+    { id: "EC", label: "EndpointSlice 컨트롤러" },
+    { id: "PX", label: "kube-proxy, Ingress, LB" },
+  ]}
+  items={[
+    { from: "U", to: "API", text: "DELETE pod" },
+    {
+      from: "API",
+      to: "API",
+      text: "deletionTimestamp, grace 기록",
+      reply: true,
+    },
+    {
+      frame: "par",
+      sections: [
+        {
+          label: "kubelet 경로",
+          items: [
+            { from: "API", to: "KL", text: "watch 이벤트", reply: true },
+            { from: "KL", to: "KL", text: "preStop 실행" },
+            { from: "KL", to: "KL", text: "SIGTERM 전송" },
+          ],
+        },
+        {
+          label: "엔드포인트 경로",
+          items: [
+            { from: "API", to: "EC", text: "watch 이벤트", reply: true },
+            {
+              from: "EC",
+              to: "API",
+              text: "엔드포인트 ready=false, terminating=true",
+            },
+            { from: "API", to: "PX", text: "watch 이벤트", reply: true },
+            { from: "PX", to: "PX", text: "규칙과 백엔드 목록 갱신" },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 이 두 경로 사이에는 동기화 지점이 없다. kubelet이 EndpointSlice 전파를 기다리려면 kube-proxy, Ingress, 외부 LB 등 모든 소비자의 반영 완료를 알아야 한다. 소비자의 수와 종류가 열려 있어서 이는 사실상 불가능하다. 그래서 플랫폼은 유예 시간만 제공하고, 전파 지연을 흡수하는 책임은 preStop과 앱에 맡긴다.
 
@@ -177,14 +224,23 @@ kubectl exec stubborn -- sh -c 'grep -E "Name|SigCgt" /proc/1/status'
 
 해결은 `exec` 형식의 ENTRYPOINT로 앱이 직접 PID 1이 되게 하거나, `tini` 같은 init 프로세스를 앞에 두는 것이다.
 
-```mermaid
-flowchart TD
-  S[SIGTERM 도착] --> H{PID 1에 핸들러가 있나}
-  H -->|없음| W[무시됨, grace 만료까지 대기]
-  W --> K[SIGKILL, exit 137]
-  H -->|있음| D[drain 후 종료]
-  D --> X[exit 0 또는 143]
-```
+<FlowSteps
+  label="SIGTERM이 PID 1에 도착했을 때"
+  steps={[
+    { title: "SIGTERM 도착" },
+    {
+      title: "PID 1에 핸들러가 있나?",
+      branches: [
+        { label: "있음" },
+        { label: "없음", goto: "ignored", tone: "danger" },
+      ],
+    },
+    { title: "drain 후 종료" },
+    { title: "exit 0 또는 143", tone: "accent", end: true },
+    { id: "ignored", title: "무시됨, grace 만료까지 대기", tone: "danger" },
+    { title: "SIGKILL, exit 137", tone: "danger" },
+  ]}
+/>
 
 ## 7. 현장 사례: 배포 때마다 502가 터진 이유
 

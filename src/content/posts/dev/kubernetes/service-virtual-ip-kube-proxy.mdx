@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:30:00.000Z
+modDatetime: 2026-12-10T13:11:00.000Z
 title: "Service 가상 IP와 kube-proxy, DNAT와 conntrack으로 만드는 안정적인 주소"
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: ClusterIP가 어떤 인터페이스에도 없는 가상 IP인데도 요청이 Pod에 닿는 이유를 kube-proxy, DNAT, conntrack과 iptables, IPVS, nftables 모드로 풀어 설명한다.
 order: 23
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -52,20 +56,28 @@ client Pod                           worker node
 
 이름과 달리 **kube-proxy**는 패킷을 중계하지 않는다. Service와 EndpointSlice를 감시(watch)하다가 바뀌면 노드의 커널 규칙을 다시 써 주는 컨트롤 루프다. 패킷 자체는 커널이 처리한다. (Cilium의 kube-proxy replacement처럼 eBPF로 이 역할을 대체하는 구현도 있다.)
 
-```mermaid
-sequenceDiagram
-    participant U as 사용자
-    participant API as kube-apiserver
-    participant EC as EndpointSlice 컨트롤러
-    participant KP as kube-proxy (각 노드)
-    participant K as 노드 커널 netfilter
-    U->>API: Service 생성
-    API->>API: ClusterIP 할당
-    EC->>API: selector에 맞는 Ready Pod IP로 EndpointSlice 갱신
-    KP->>API: Service, EndpointSlice watch
-    API-->>KP: 변경 알림
-    KP->>K: 규칙 다시 쓰기
-```
+<SequenceTimeline
+  label="Service 생성이 노드 커널 규칙으로 이어지는 순서"
+  participants={[
+    { id: "U", label: "사용자" },
+    { id: "API", label: "kube-apiserver" },
+    { id: "EC", label: "EndpointSlice 컨트롤러" },
+    { id: "KP", label: "kube-proxy", detail: "각 노드" },
+    { id: "K", label: "노드 커널 netfilter" },
+  ]}
+  items={[
+    { from: "U", to: "API", text: "Service 생성" },
+    { from: "API", to: "API", text: "ClusterIP 할당" },
+    {
+      from: "EC",
+      to: "API",
+      text: "selector에 맞는 Ready Pod IP로 EndpointSlice 갱신",
+    },
+    { from: "KP", to: "API", text: "Service, EndpointSlice watch" },
+    { from: "API", to: "KP", text: "변경 알림", reply: true },
+    { from: "KP", to: "K", text: "규칙 다시 쓰기" },
+  ]}
+/>
 
 세 단계의 의미는 이렇다. 먼저 Service가 만들어지면 API 서버가 ClusterIP를 배정한다. 다음으로 EndpointSlice 컨트롤러가 selector에 맞고 Ready인 Pod의 IP 목록을 EndpointSlice로 만든다. 마지막으로 모든 노드의 kube-proxy가 변경을 watch하고 자기 노드의 커널 규칙을 동기화한다. 이때 Service마다 규칙이 노드 수만큼 중복 설치된다.
 
@@ -75,14 +87,30 @@ iptables 모드에서 변경이 잦으면 매번 다시 쓰는 비용이 문제�
 
 iptables 모드에서 패킷이 지나는 길을 따라가자. 클라이언트가 ClusterIP:80으로 보내면 nat 테이블의 `KUBE-SERVICES` 체인이 목적지 IP와 포트를 보고 Service별 `KUBE-SVC-*` 체인으로 점프한다. 그 안에서 규칙 하나가 엔드포인트를 확률로 골라 `KUBE-SEP-*` 체인으로 보내고, 거기서 **DNAT**(Destination NAT, 목적지 주소 변환)이 목적지를 `PodIP:targetPort`로 바꾼다.
 
-```mermaid
-flowchart LR
-    C[클라이언트 Pod dst=ClusterIP:80] --> S[KUBE-SERVICES]
-    S --> V[KUBE-SVC-xxx]
-    V -->|첫 규칙 확률 1/3| A[KUBE-SEP-A DNAT 10.244.1.5]
-    V -->|남은 것 중 1/2| B[KUBE-SEP-B DNAT 10.244.2.7]
-    V -->|나머지 전부| D[KUBE-SEP-C DNAT 10.244.2.9]
-```
+<FlowSteps
+  label="iptables 모드에서 ClusterIP 패킷이 엔드포인트를 고르는 경로"
+  steps={[
+    { title: "클라이언트 Pod", detail: "dst=ClusterIP:80" },
+    { title: "KUBE-SERVICES" },
+    { title: "KUBE-SVC-xxx" },
+    {
+      split: [
+        {
+          label: "첫 규칙 확률 1/3",
+          steps: [{ title: "KUBE-SEP-A", detail: "DNAT 10.244.1.5" }],
+        },
+        {
+          label: "남은 것 중 1/2",
+          steps: [{ title: "KUBE-SEP-B", detail: "DNAT 10.244.2.7" }],
+        },
+        {
+          label: "나머지 전부",
+          steps: [{ title: "KUBE-SEP-C", detail: "DNAT 10.244.2.9" }],
+        },
+      ],
+    },
+  ]}
+/>
 
 노드에서 규칙을 읽어 보면 이렇게 생겼다(원문 실습의 예상 출력에서 `-m comment` 부분을 줄였다. 해시와 IP는 환경마다 다르다). `k8s-lab-worker2`에서 같은 명령을 실행해도 같은 규칙이 나온다. kube-proxy가 노드마다 같은 규칙을 동기화하기 때문이다.
 

@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:22:00.000Z
+modDatetime: 2026-12-10T13:08:00.000Z
 title: kubelet, CRI, containerd, runc로 보는 컨테이너의 실체
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: kubelet이 CRI로 요청하고 containerd와 runc가 namespace, cgroup, overlayfs로 프로세스를 만드는 과정을 따라가며 OOMKilled와 sandbox 재생성이 왜 생기는지 설명한다.
 order: 16
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -27,24 +31,28 @@ kubelet이 특정 런타임에 묶여 있으면 런타임을 바꿀 때마다 ku
 
 kubelet은 apiserver를 watch해서 자기 노드에 배정된 Pod를 알아내고, 원하는 상태와 런타임의 실제 상태를 비교해 부족한 것을 만들어 달라고 요청한다. 원문 기준으로 CRI는 Pod와 컨테이너를 다루는 RuntimeService와 이미지를 다루는 ImageService로 나뉜다.
 
-```mermaid
-sequenceDiagram
-    participant K as kubelet
-    participant C as containerd
-    participant N as CNI plugin
-    participant R as shim and runc
-    K->>C: RunPodSandbox
-    C->>C: pause container creates netns and ipc ns
-    C->>N: ADD for the sandbox netns
-    N-->>C: Pod IP assigned
-    K->>C: PullImage
-    K->>C: CreateContainer with sandbox id
-    C->>R: create container
-    R-->>C: container created
-    K->>C: StartContainer
-    C->>R: start
-    C-->>K: container running
-```
+<SequenceTimeline
+  label="kubelet이 CRI로 Pod와 컨테이너를 만드는 순서"
+  participants={[
+    { id: "K", label: "kubelet" },
+    { id: "C", label: "containerd" },
+    { id: "N", label: "CNI 플러그인" },
+    { id: "R", label: "shim과 runc" },
+  ]}
+  items={[
+    { from: "K", to: "C", text: "RunPodSandbox" },
+    { from: "C", to: "C", text: "pause 컨테이너가 netns와 ipc ns 생성" },
+    { from: "C", to: "N", text: "sandbox netns에 ADD" },
+    { from: "N", to: "C", text: "Pod IP 할당", reply: true },
+    { from: "K", to: "C", text: "PullImage" },
+    { from: "K", to: "C", text: "CreateContainer (sandbox id 포함)" },
+    { from: "C", to: "R", text: "컨테이너 생성" },
+    { from: "R", to: "C", text: "컨테이너 생성됨", reply: true },
+    { from: "K", to: "C", text: "StartContainer" },
+    { from: "C", to: "R", text: "시작" },
+    { from: "C", to: "K", text: "컨테이너 실행 중", reply: true },
+  ]}
+/>
 
 kubelet이 호출하는 것은 CRI뿐이다. 네트워크 연결(CNI)과 프로세스 생성(runc)은 런타임이 맡는다. 이 분리 덕분에 같은 kubelet이 containerd든 CRI-O든 같은 방식으로 다룬다.
 
@@ -89,17 +97,20 @@ done
 
 containerd는 컨테이너마다 containerd-shim이라는 작은 프로세스를 띄우고, shim이 OCI 런타임인 runc를 호출한다. OCI 런타임(OCI runtime)은 컨테이너 설정과 rootfs를 받아 실제 프로세스를 만드는 저수준 도구이고, runc가 그 대표 구현이다. 원문 기준으로 runc가 하는 일은 다음 순서다.
 
-```mermaid
-flowchart TD
-    A[containerd] --> B[containerd-shim]
-    B --> C[runc]
-    C --> D[clone or unshare creates namespaces]
-    D --> E[put process into cgroup]
-    E --> F[mount rootfs with overlayfs]
-    F --> G[apply capabilities and seccomp]
-    G --> H[exec app]
-    H --> I[runc exits, shim stays as parent]
-```
+<FlowSteps
+  label="containerd에서 앱 프로세스까지"
+  steps={[
+    { title: "containerd" },
+    { title: "containerd-shim" },
+    { title: "runc" },
+    { title: "clone이나 unshare로 namespace 생성" },
+    { title: "프로세스를 cgroup에 넣음" },
+    { title: "overlayfs로 rootfs 마운트" },
+    { title: "capabilities와 seccomp 적용" },
+    { title: "앱 exec" },
+    { title: "runc 종료, shim이 부모로 남음", tone: "accent" },
+  ]}
+/>
 
 이 방식은 유닉스의 fork 후 exec 모델 위에 있다. 프로세스를 복제해 환경을 꾸민 뒤 앱으로 갈아입는 흐름은 [fork와 Copy-on-Write](/posts/cs/os/fork-copy-on-write/)에서 다룬 내용과 같다.
 
@@ -180,14 +191,30 @@ CPU limit은 평균 사용률이 아니라 주기별 쿼터다. 200m limit에서
 
 ### sandbox가 죽으면 Pod 전체가 다시 만들어진다
 
-```mermaid
-flowchart TD
-    A[container exited] --> B{which one died}
-    B -->|app container only| C[keep sandbox, restart that container]
-    B -->|pause sandbox| D[netns is gone]
-    D --> E[kubelet sees sandbox changed]
-    E --> F[recreate sandbox and all containers]
-```
+<FlowSteps
+  label="어느 컨테이너가 죽었는지에 따른 kubelet의 대응"
+  steps={[
+    { title: "컨테이너 종료" },
+    { title: "어느 쪽이 죽었나?", kind: "decision" },
+    {
+      split: [
+        {
+          label: "앱 컨테이너만",
+          steps: [{ title: "sandbox 유지, 그 컨테이너만 재시작" }],
+        },
+        {
+          label: "pause sandbox",
+          tone: "danger",
+          steps: [
+            { title: "netns가 사라짐", tone: "danger" },
+            { title: "kubelet이 sandbox 변경을 감지" },
+            { title: "sandbox와 모든 컨테이너를 다시 만듦" },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 앱 컨테이너 하나가 죽으면 kubelet은 sandbox를 유지한 채 그 컨테이너만 재시작하므로 Pod IP가 그대로다. sandbox가 사라지면 network namespace도 사라지므로 모든 컨테이너를 새 sandbox로 다시 만들고 IP가 바뀔 수도 있다. `crictl stop <컨테이너>`와 `crictl stopp <sandbox>`로 두 경우를 각각 재현하면 `RESTARTS`와 이벤트의 차이로 확인된다.
 
