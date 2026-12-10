@@ -4,8 +4,10 @@
  * dashed lifelines; each item is a row, either a numbered message arrow or a
  * note over one or two participants; a frame boxes rows into labelled
  * sections (alt/else and the like). Positions are CSS percentages of the
- * column count, so it scales with the column and scrolls in its box when the
- * screen is narrower than the minimum column width. See NOTE.md for usage.
+ * column count, so it scales with the column. The minimum column width comes
+ * from the text (sequenceWidth.ts); when the columns do not fit, the board
+ * scrolls inside its box and a fade on the edge shows there is more. See
+ * NOTE.md for usage.
  */
 import {
   resolveSequence,
@@ -13,6 +15,7 @@ import {
   type SequenceParticipant,
 } from "./sequenceModel";
 import SequenceRow from "./SequenceRow.astro";
+import { columnMinRem } from "./sequenceWidth";
 
 type Props = {
   participants: readonly SequenceParticipant[];
@@ -24,73 +27,84 @@ type Props = {
 };
 
 const { participants, items, caption, label } = Astro.props;
-const { rows } = resolveSequence(participants, items);
+const sequence = resolveSequence(participants, items);
+const { rows } = sequence;
+const columnMin = columnMinRem(sequence);
 ---
 
 <figure
-  class="sequence not-prose border-border bg-background text-foreground my-8 overflow-x-auto rounded-xl border p-3 sm:p-5"
+  class="sequence not-prose border-border bg-background text-foreground my-8 rounded-xl border p-3 sm:p-5"
   data-diagram="sequence"
   data-pagefind-ignore
   aria-label={caption ? undefined : label}
-  style={`--cols: ${participants.length}`}
+  style={`--cols: ${participants.length}; --col-min: ${columnMin}rem`}
 >
-  <div class="board">
-    <ul class="heads m-0 grid list-none gap-2 p-0" aria-label="참여자">
-      {
-        participants.map(participant => (
-          <li class="border-border bg-muted/40 rounded-lg border px-2 py-2 text-center">
-            <span class="block text-sm leading-snug font-semibold break-keep">
-              {participant.label}
-            </span>
-            {participant.detail && (
-              <span class="text-muted-foreground block text-xs break-keep">
-                {participant.detail}
-              </span>
-            )}
-          </li>
-        ))
-      }
-    </ul>
-    <ol class="rows m-0 list-none p-0">
-      {
-        participants.map((_, column) => (
-          <span
-            class="lifeline"
-            style={`--col: ${column}`}
-            aria-hidden="true"
-          />
-        ))
-      }
-      {
-        rows.map(row =>
-          row.kind === "frame" ? (
-            <li class="frame" data-frame={row.frame}>
-              {row.sections.map((section, index) => (
-                <div class="section">
-                  <p class="frame-head m-0 text-xs leading-snug break-keep">
-                    {index === 0 && (
-                      <span class="frame-title rounded px-1.5 py-0.5 font-semibold">
-                        {row.title}
-                      </span>
-                    )}
-                    <span class="text-muted-foreground">
-                      <span class="sr-only">조건: </span>[{section.label}]
-                    </span>
-                  </p>
-                  <ol class="m-0 list-none p-0">
-                    {section.rows.map(inner => (
-                      <SequenceRow row={inner} />
-                    ))}
-                  </ol>
-                </div>
-              ))}
-            </li>
-          ) : (
-            <SequenceRow row={row} />
-          )
-        )
-      }
-    </ol>
+  <div class="viewport">
+    <div class="scroller">
+      <div class="board">
+        <ul class="heads m-0 grid list-none gap-2 p-0" aria-label="참여자">
+          {
+            participants.map(participant => (
+              <li class="border-border bg-muted/40 rounded-lg border px-2 py-2 text-center">
+                <span class="block text-sm leading-snug font-semibold break-keep">
+                  {participant.label.split(/\s+/).map((word, index) => (
+                    <>
+                      {index > 0 && " "}
+                      <span class="whitespace-nowrap">{word}</span>
+                    </>
+                  ))}
+                </span>
+                {participant.detail && (
+                  <span class="text-muted-foreground block text-xs break-keep">
+                    {participant.detail}
+                  </span>
+                )}
+              </li>
+            ))
+          }
+        </ul>
+        <ol class="rows m-0 list-none p-0">
+          {
+            participants.map((_, column) => (
+              <span
+                class="lifeline"
+                style={`--col: ${column}`}
+                aria-hidden="true"
+              />
+            ))
+          }
+          {
+            rows.map(row =>
+              row.kind === "frame" ? (
+                <li class="frame" data-frame={row.frame}>
+                  {row.sections.map((section, index) => (
+                    <div class="section">
+                      <p class="frame-head m-0 text-xs leading-snug break-keep">
+                        {index === 0 && (
+                          <span class="frame-title rounded px-1.5 py-0.5 font-semibold">
+                            {row.title}
+                          </span>
+                        )}
+                        <span class="text-muted-foreground">
+                          <span class="sr-only">조건: </span>[{section.label}]
+                        </span>
+                      </p>
+                      <ol class="m-0 list-none p-0">
+                        {section.rows.map(inner => (
+                          <SequenceRow row={inner} />
+                        ))}
+                      </ol>
+                    </div>
+                  ))}
+                </li>
+              ) : (
+                <SequenceRow row={row} />
+              )
+            )
+          }
+        </ol>
+      </div>
+    </div>
   </div>
   {
     caption && (
@@ -102,9 +116,77 @@ const { rows } = resolveSequence(participants, items);
 </figure>
 
 <style>
-  /* Each column is at least this wide; narrower screens scroll the box. */
+  /* Each column is at least --col-min wide; narrower boxes scroll. */
   .board {
-    min-width: calc(var(--cols) * 6.5rem);
+    min-width: calc(var(--cols) * var(--col-min));
+  }
+
+  .viewport {
+    position: relative;
+    timeline-scope: --sequence-scroll;
+  }
+
+  .scroller {
+    overflow-x: auto;
+    scroll-timeline: --sequence-scroll x;
+  }
+
+  /*
+   * Fades on the edges where the board continues. They follow the scroll
+   * position through a scroll-driven animation, so they need no script; when
+   * the board fits, the timeline is inactive and both stay hidden. Browsers
+   * without scroll timelines show only the scrollbar.
+   */
+  .viewport::before,
+  .viewport::after {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 1;
+    width: 2.5rem;
+    opacity: 0;
+    pointer-events: none;
+    content: "";
+    animation-duration: auto;
+    animation-timing-function: linear;
+    animation-fill-mode: both;
+    animation-timeline: --sequence-scroll;
+  }
+
+  .viewport::before {
+    left: 0;
+    background: linear-gradient(to right, var(--background), transparent);
+    box-shadow: inset 6px 0 6px -6px
+      color-mix(in srgb, var(--foreground) 35%, transparent);
+    animation-name: sequence-fade-start;
+  }
+
+  .viewport::after {
+    right: 0;
+    background: linear-gradient(to left, var(--background), transparent);
+    box-shadow: inset -6px 0 6px -6px
+      color-mix(in srgb, var(--foreground) 35%, transparent);
+    animation-name: sequence-fade-end;
+  }
+
+  @keyframes sequence-fade-start {
+    from {
+      opacity: 0;
+    }
+    8%,
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes sequence-fade-end {
+    from,
+    92% {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
   }
 
   .heads {
