@@ -103,7 +103,10 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 ```
 
 - 컴포넌트 안에서는 `h2`~`h6`, `pre`, `img` 태그를 피합니다. 글 페이지 스크립트가 본문 전체의 제목에 `#` 링크를, `pre`에 복사 버튼을, 이미지에 확대 기능을 붙이기 때문입니다.
-- 예시 컴포넌트: `src/components/interactive/lru/LruCacheVisualizer.tsx` (위 코드처럼 쓰며, `initialCapacity`는 1~6)
+- 예시 컴포넌트
+  - `src/components/interactive/lru/LruCacheVisualizer.tsx`: `initialCapacity`(1~6), 「예시」 버튼으로 재생할 `exampleCapacity`와 `exampleOperations`(`{ kind: "put", key, value }`, `{ kind: "get", key }` 배열)를 받습니다. 사용 예: `lru-cache-design.mdx`
+  - `src/components/interactive/page-replacement/PageReplacementVisualizer.tsx`: `initialAlgorithm`(`fifo`, `lru`, `clock`, `opt`), `initialFrames`(1~7), `initialCompare`(프레임 N개와 N+1개 비교), `initialReference`(공백 구분 참조열)를 받습니다. 사용 예: `page-replacement-algorithms.mdx`
+- 상태 계산은 UI와 분리된 순수 함수 모델(`*Model.ts`)에 두고, 옆에 `*.test.ts`로 vitest 단위 테스트를 둡니다. `pnpm test`로 실행합니다.
 - `draft: true` 글은 dev 서버(`pnpm dev`)에서만 보이고 빌드에서는 빠집니다. 발행 전에 `http://localhost:4321/posts/<대분류>/<소분류>/<파일명>/`으로 열어 위젯을 확인할 수 있습니다.
 
 ---
@@ -114,4 +117,5 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 
 ```bash
 pnpm run build
+pnpm test
 ```
