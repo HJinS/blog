@@ -4,7 +4,7 @@ import { useFlipAnimation } from "../useFlipAnimation";
 import { useStepPlayer } from "../useStepPlayer";
 import type { BoardScenario, PodTone } from "./boardModel";
 import { ClusterView, EventLogGroup, FactList } from "./BoardViews";
-import { primaryButton, secondaryButton } from "./controls";
+import { primaryButton, secondaryButton } from "../controls";
 
 const FORM_TAGS = new Set(["INPUT", "SELECT", "TEXTAREA"]);
 

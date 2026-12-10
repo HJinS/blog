@@ -5,7 +5,7 @@ import {
   ChoiceButtons,
   SelectField,
   WidgetFrame,
-} from "../controls";
+} from "../../controls";
 import { SCORING_STRATEGIES, type ScoringStrategy } from "../scheduling";
 import {
   CPU_REQUEST_OPTIONS,

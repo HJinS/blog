@@ -7,7 +7,7 @@ import {
   rangeOptions,
   SelectField,
   WidgetFrame,
-} from "../controls";
+} from "../../controls";
 import { MAX_REPLICAS_LIMIT, SYNC_SECONDS, simulateHpa } from "./hpaModel";
 import {
   findHpaPreset,

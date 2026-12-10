@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useId } from "preact/hooks";
 
-/** Form pieces shared by the scenario widgets of the cluster board. */
+/** Form pieces shared by the interactive widgets (cluster board, timeline). */
 
 export const inputClass =
   "border-border bg-background text-foreground w-full min-w-0 rounded-md border px-2 py-1.5 font-mono text-sm";
