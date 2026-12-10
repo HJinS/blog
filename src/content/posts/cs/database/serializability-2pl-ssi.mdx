@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T05:26:43.000Z
+modDatetime: 2026-12-10T12:00:40.000Z
 title: 직렬 가능성, 2PL과 SSI는 어떻게 write skew를 막는가
 featured: false
 draft: false
@@ -11,6 +12,8 @@ tags:
 description: 직렬 가능성을 선행 그래프로 판별하는 법과, 2PL은 락 대기로, SSI는 rw 의존 감시 후 abort로 같은 write skew를 막는 과정을 당직 의사 예시로 비교한다.
 order: 9
 ---
+
+import TxStepper from "@/components/interactive/tx-stepper/TxStepper";
 
 ## 개요
 
@@ -223,6 +226,10 @@ COMMIT -> 당직 1명(Bob)
 
 타이밍이 다르면 데드락 없이 대기로 끝난다. T1이 `UPDATE`까지 마친 뒤 T2가 읽으려 하면, T2의 공유 락 요청이 T1의 배타 락에 막힌다. T1이 커밋하면 T2는 1명을 읽고 빠지지 않는다.
 
+아래 위젯은 위 타임라인을 InnoDB SERIALIZABLE로 실행한다. 일반 `SELECT`가 공유 넥스트 키 락을 잡고, t5와 t7의 `UPDATE`가 서로의 공유 락을 기다리다 교착 상태가 되는 과정이 락 목록에 나온다. 격리 수준을 REPEATABLE READ로 낮추면 둘 다 커밋되어 당직이 0명이 된다.
+
+<TxStepper client:visible scenarios={["on-call-2pl"]} />
+
 ### 행이 아니라 조건을 잠가야 한다
 
 `count(*)`는 "당직인 의사"라는 **조건**을 읽는다. 그 사이 누군가 당직 의사를 새로 INSERT하면 읽은 결과가 달라진다. 이런 새 행을 막으려면 행뿐 아니라 조건 범위도 잠가야 한다. 이를 **술어 락**(predicate lock)이라 한다.
@@ -327,6 +334,10 @@ COMMIT -> 성공
 
 두 트랜잭션이 모두 쓰기를 마치고 아직 아무도 커밋하지 않았다면 어떨까? 그때는 둘 다 pivot 후보다. 먼저 커밋하는 쪽이 성공하고, 남은 쪽이 실패한다.
 
+아래 위젯은 같은 예시를 PostgreSQL SERIALIZABLE로 실행한다. SIREAD 락과 rw 의존이 생기는 순간, 그리고 T2가 pivot으로 실패하는 순간을 볼 수 있다. DB를 MySQL로 바꾸면 4절의 2PL과 비교된다.
+
+<TxStepper client:visible scenarios={["on-call-ssi"]} />
+
 ### 재시도가 같은 이유로 또 실패하지 않게
 
 PostgreSQL은 실패시킬 트랜잭션을 고를 때 규칙이 있다. 충돌 집합의 다른 트랜잭션이 **커밋에 성공하기 전에는** 누구도 취소하지 않는다. Ports와 Grittner는 이를 **safe retry** 규칙이라 불렀다.
@@ -362,6 +373,10 @@ T3: W(z)           z를 쓰고 가장 먼저 커밋
 간선은 `T1 -> T2`(T1이 읽은 y를 T2가 씀)와 `T2 -> T3`(T2가 읽은 z를 T3가 씀) 두 개다. T_out인 T3가 먼저 커밋했으니 위험 구조다.
 
 하지만 T3에서 T1로 돌아오는 간선이 없다. 사이클이 아니다. 직렬 순서 T1 -> T2 -> T3가 존재하는데도 SSI는 하나를 abort한다.
+
+아래 위젯으로 이 오탐을 확인할 수 있다. REPEATABLE READ로 바꾸면 세 트랜잭션이 모두 커밋되고 이상 현상도 없다. SERIALIZABLE에서는 T2가 실패한다.
+
+<TxStepper client:visible scenarios={["ssi-false-positive"]} />
 
 오탐을 늘리는 원인이 하나 더 있다. 메모리를 아끼려고 SIREAD 락을 **행 -> 페이지 -> 테이블**로 합친다. 테이블 전체를 읽은 것으로 기록되면, 실제로 겹치지 않는 쓰기도 rw 간선이 된다. 순차 스캔은 처음부터 테이블 단위 SIREAD 락을 잡는다.
 

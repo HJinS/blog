@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T05:25:43.000Z
+modDatetime: 2026-12-10T12:00:40.000Z
 title: InnoDB 갭 락과 넥스트 키 락, 그리고 INSERT 데드락
 featured: false
 draft: false
@@ -12,6 +13,8 @@ tags:
 description: InnoDB가 존재하지 않는 행까지 잠그는 이유와 갭 락·넥스트 키 락의 범위, 그리고 "없으면 INSERT" 패턴에서 데드락이 나는 과정을 이해한다.
 order: 10
 ---
+
+import TxStepper from "@/components/interactive/tx-stepper/TxStepper";
 
 ## 개요
 
@@ -47,6 +50,10 @@ T1이 같은 쿼리를 다시 실행하면 4행이 나온다. 없던 행이 "유
 > 범위를 잠근다는 것은 지금 있는 행뿐 아니라, 그 범위에 앞으로 들어올 수 있는 자리까지 잠그는 것이다.
 
 InnoDB의 기본 격리 수준은 REPEATABLE READ다. 일반 `SELECT`는 MVCC 스냅샷으로 읽기 때문에 락이 필요 없다. 하지만 `SELECT ... FOR UPDATE`, `UPDATE`, `DELETE`는 스냅샷이 아니라 가장 최근에 커밋된 데이터를 읽고 락을 잡는다. 이런 읽기를 잠금 읽기(locking read)라 한다. 이때 팬텀을 막으려고 레코드 사이의 빈 구간(gap)까지 잠근다.
+
+아래 위젯은 이 예시를 실행한다. REPEATABLE READ에서는 `amount` 인덱스 위에 넥스트 키 락이 걸려 15의 INSERT가 기다리고, READ COMMITTED로 바꾸면 레코드 락만 남아 15가 끼어들고 두 번째 읽기에서 팬텀이 생긴다.
+
+<TxStepper client:visible scenarios={["range-phantom"]} />
 
 ---
 
@@ -173,6 +180,14 @@ SELECT * FROM t WHERE id = 15 FOR UPDATE;   -- id는 유니크, 15는 없음
 | 범위 조건 | 범위 안의 넥스트 키 락들 |
 | 인덱스 없음 | 스캔한 모든 행과 갭 |
 
+아래 위젯에서 경우 1~3을 실행해 볼 수 있다. 인덱스 줄의 각 칸이 레코드와 갭이고, 칸 안에 어느 세션이 어떤 락을 쥐었거나 기다리는지 표시된다.
+
+<TxStepper
+  client:visible
+  scenarios={["non-unique-equality", "unique-search"]}
+  initialScenario="non-unique-equality"
+/>
+
 ---
 
 ## 4. 갭 락끼리는 충돌하지 않는다
@@ -246,6 +261,10 @@ InnoDB는 락 대기 그래프에서 사이클을 찾아내 한쪽 트랜잭션�
 ```
 ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction
 ```
+
+아래 위젯으로 이 타임라인을 한 단계씩 따라갈 수 있다. t2와 t4에서 두 갭 락이 함께 잡히고, t5와 t6의 삽입 의도 락이 서로를 기다리다 교착 상태가 된다. READ COMMITTED로 바꾸면 갭 락이 없어 T1의 INSERT가 바로 들어가고, T2는 중복 키 에러를 받는다.
+
+<TxStepper client:visible scenarios={["insert-deadlock"]} />
 
 ### 이 데드락을 피하는 방법
 

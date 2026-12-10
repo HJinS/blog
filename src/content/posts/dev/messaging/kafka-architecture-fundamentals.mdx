@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-09-09T00:00:00.000Z
-modDatetime: 2026-12-10T10:47:00.000Z
+modDatetime: 2026-12-10T12:00:40.000Z
 title: "Kafka 기본 구조: 이벤트 스트리밍, 클러스터, 복제와 ISR, Log Compaction"
 slug: kafka-architecture-fundamentals
 featured: false
@@ -13,6 +13,7 @@ order: 1
 
 import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
+import KafkaReplicationBoard from "@/components/interactive/kafka-board/KafkaReplicationBoard";
 
 
 ## 개요
@@ -444,6 +445,10 @@ acks=all (안전 - 느림)
 └─ Producer: 응답받고 다음 메시지
 ```
 
+아래 보드에서 acks별로 메시지를 쓰고 리더 브로커를 멈춰 볼 수 있다. 「acks=1 직후 리더 장애」는 팔로워가 따라잡기 전에 리더가 멈추면 응답까지 받은 메시지가 사라지는 경우이고, 「acks=all 직후 리더 장애」는 같은 순서에서 메시지가 새 리더에 남는 경우다. 「min.insync.replicas=2」는 ISR이 줄었을 때 acks=all 쓰기가 거절되는 모습이다. 참고로 Kafka 3.0부터 프로듀서 기본값은 `acks=all`이다.
+
+<KafkaReplicationBoard client:visible initialPreset="acks-one-loss" />
+
 ### ISR (In-Sync Replicas)
 
 **핵심**: ISR에 속한 Broker만 새 Leader 후보
@@ -469,6 +474,10 @@ Partition 0
 **왜 ISR만?**
 - ISR 멤버 = Leader와 거의 같은 데이터
 - 다른 Broker = 오래된 데이터 -> Leader 되면 손실!
+
+아래 보드는 위 두 경우를 단계별로 보여 준다. 리더가 멈추면 컨트롤러는 복제본 목록 순서에서 살아 있는 첫 ISR 멤버를 새 리더로 고르므로, 이 예시에서는 Broker 2가 아니라 Broker 1이 리더가 된다. 「Broker 1이 느려짐」에서는 ISR이 줄었다가 다시 늘어난다.
+
+<KafkaReplicationBoard client:visible initialPreset="leader-crash" />
 
 ---
 
