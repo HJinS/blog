@@ -1,5 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useId } from "preact/hooks";
+import type { StepPlayer } from "./useStepPlayer";
 
 /** Form pieces shared by the interactive widgets (cluster board, timeline). */
 
@@ -170,4 +171,73 @@ export function rangeOptions(from: number, to: number): Choice<string>[] {
     const value = String(from + index);
     return { value, label: value };
   });
+}
+
+/**
+ * 처음/이전/자동 재생/다음/끝 for a `useStepPlayer` over `total` steps.
+ * `children` go after the buttons, e.g. the current step in text.
+ */
+export function StepButtons({
+  player,
+  total,
+  label = "단계 이동",
+  children,
+}: {
+  player: StepPlayer;
+  total: number;
+  label?: string;
+  children?: ComponentChildren;
+}) {
+  const position = Math.min(player.position, total);
+  const atStart = position === 0;
+  const atEnd = position >= total;
+  return (
+    <div
+      class="flex flex-wrap items-center gap-2"
+      role="group"
+      aria-label={label}
+    >
+      <button
+        type="button"
+        class={secondaryButton}
+        disabled={atStart}
+        onClick={() => player.goTo(0)}
+      >
+        처음
+      </button>
+      <button
+        type="button"
+        class={secondaryButton}
+        disabled={atStart}
+        onClick={() => player.goTo(position - 1)}
+      >
+        이전
+      </button>
+      <button
+        type="button"
+        class={primaryButton}
+        aria-pressed={player.playing}
+        onClick={player.togglePlay}
+      >
+        {player.playing ? "일시정지" : atEnd ? "다시 재생" : "자동 재생"}
+      </button>
+      <button
+        type="button"
+        class={secondaryButton}
+        disabled={atEnd}
+        onClick={() => player.goTo(position + 1)}
+      >
+        다음
+      </button>
+      <button
+        type="button"
+        class={secondaryButton}
+        disabled={atEnd}
+        onClick={() => player.goTo(total)}
+      >
+        끝
+      </button>
+      {children}
+    </div>
+  );
 }
