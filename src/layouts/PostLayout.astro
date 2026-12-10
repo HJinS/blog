@@ -1,5 +1,6 @@
 ---
 import Layout from "./Layout.astro";
+import type { CollectionEntry } from "astro:content";
 import config from "@/config";
 
 type Props = {
@@ -10,6 +11,7 @@ type Props = {
   canonicalURL?: string;
   pubDatetime?: Date;
   modDatetime?: Date | null;
+  postLayout?: CollectionEntry<"posts">["data"]["postLayout"];
 };
 
 const { site } = config;
@@ -22,6 +24,7 @@ const {
   canonicalURL = new URL(Astro.url.pathname, Astro.site).href,
   pubDatetime,
   modDatetime,
+  postLayout = "default",
 } = Astro.props;
 
 const effectiveModDatetime = modDatetime ?? pubDatetime;
@@ -51,7 +54,14 @@ const structuredData = {
 };
 ---
 
-<Layout {title} {description} {ogImage} {canonicalURL} ogType="article">
+<Layout
+  {title}
+  {description}
+  {ogImage}
+  {canonicalURL}
+  ogType="article"
+  showCategorySidebar={postLayout !== "wide"}
+>
   <Fragment slot="head">
     {
       pubDatetime && (

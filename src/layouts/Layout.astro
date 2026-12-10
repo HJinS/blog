@@ -14,6 +14,7 @@ type Props = {
   canonicalURL?: string;
   ogType?: "website" | "article";
   noindex?: boolean;
+  showCategorySidebar?: boolean;
 };
 
 const { site } = config;
@@ -25,6 +26,7 @@ const {
   canonicalURL = new URL(Astro.url.pathname, Astro.site).href,
   ogType = "website",
   noindex = false,
+  showCategorySidebar = true,
 } = Astro.props;
 
 const socialImageURL = new URL(ogImage, Astro.site ?? Astro.url);
@@ -124,7 +126,7 @@ const rssHref = getAssetPath("rss.xml");
   <body
     class="bg-background font-app text-foreground selection:bg-accent/75 selection:text-accent-foreground flex min-h-svh flex-col"
   >
-    <CategorySidebar />
+    {showCategorySidebar && <CategorySidebar />}
     <slot />
     <script>
       import "@/scripts/theme";

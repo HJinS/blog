@@ -83,7 +83,32 @@ GitHub Pages는 정적 디렉토리(`.../index.html`) 구조로 서빙하므로 
 
 ---
 
-## 6. 배포 전 확인 명령어
+## 6. 넓은 화면 레이아웃과 인터랙티브 컴포넌트
+
+시각화처럼 화면을 넓게 써야 하는 글은 frontmatter에 `postLayout: wide`를 추가합니다. (생략하면 `default`이며 기존 글과 똑같이 렌더링됩니다.) `layout`이라는 이름은 Astro가 레이아웃 파일 경로용으로 예약해 두어서 쓰면 빌드가 깨집니다.
+
+- `wide`이면 본문 폭 제한(`max-w-app`, prose 폭)이 풀리고 본문 컬럼이 `max-w-6xl`까지 넓어지며, 왼쪽 카테고리 사이드바가 숨겨집니다. 제목, 날짜, 카테고리, 공유, 이전글/다음글은 그대로입니다.
+- 인터랙티브 컴포넌트는 Preact(`@astrojs/preact`)로 `src/components/interactive/` 아래에 만듭니다. 색은 블로그 토큰(`bg-background`, `text-foreground`, `text-accent`, `bg-muted`, `border-border` 등)을 써야 라이트·다크 테마를 따라갑니다. 루트 요소에 `not-prose`를 붙여 본문 타이포그래피 스타일이 섞이지 않게 하고, 검색 색인에서 빼려면 `data-pagefind-ignore`를 붙입니다.
+- MDX 본문에서는 frontmatter 아래에서 import하고, 화면에 보일 때 JS를 받도록 `client:visible`을 붙입니다. `client:` 지시자가 없으면 정적 HTML만 나오고 동작하지 않습니다.
+
+```mdx
+---
+title: "..."
+postLayout: wide
+---
+
+import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer";
+
+<LruCacheVisualizer client:visible initialCapacity={3} />
+```
+
+- 컴포넌트 안에서는 `h2`~`h6`, `pre`, `img` 태그를 피합니다. 글 페이지 스크립트가 본문 전체의 제목에 `#` 링크를, `pre`에 복사 버튼을, 이미지에 확대 기능을 붙이기 때문입니다.
+- 예시: `src/content/posts/cs/algorithm/lru-cache-visualizer.mdx` (`draft: true`)
+- `draft: true` 글은 `postFilter`가 dev 서버에서도 제외하므로 라우트가 생기지 않습니다. 렌더링을 확인할 때는 잠시 `draft: false`로 바꿔서 보고 되돌립니다.
+
+---
+
+## 7. 배포 전 확인 명령어
 
 글 작성을 마친 후 아래 명령어로 빌드 및 포맷 이상 유무를 확인할 수 있습니다.
 

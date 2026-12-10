@@ -7,6 +7,7 @@ import {
 } from "astro/config";
 import tailwindcss from "@tailwindcss/vite";
 import mdx from "@astrojs/mdx";
+import preact from "@astrojs/preact";
 import sitemap from "@astrojs/sitemap";
 import { unified } from "@astrojs/markdown-remark";
 import remarkToc from "remark-toc";
@@ -215,6 +216,7 @@ export default defineConfig({
   redirects,
   integrations: [
     mdx(),
+    preact(),
     sitemap({
       filter: page => {
         if (
