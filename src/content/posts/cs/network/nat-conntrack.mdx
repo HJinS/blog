@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:28:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "NAT와 conntrack: 리눅스 연결 추적 테이블의 동작과 고갈"
 featured: false
 draft: false
@@ -12,6 +13,10 @@ tags:
 description: NAT가 응답 패킷을 되돌리려면 왜 연결 상태를 기억해야 하는지, 리눅스 conntrack 테이블의 구조와 상태, 타임아웃, 테이블이 가득 찰 때의 동작과 대응을 이해한다.
 order: 8
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 
 ## 개요
 
@@ -100,15 +105,22 @@ conntrack은 항목을 찾은 뒤 지금 패킷이 연결에서 어떤 위치인
 
 여기서 ESTABLISHED는 TCP 상태 이름과 같지만 뜻이 다르다. TCP의 ESTABLISHED는 3-way handshake 완료를 뜻한다. conntrack의 ESTABLISHED는 "응답 방향 패킷을 한 번이라도 봤다"는 뜻이라 UDP에도 붙는다. 커널 소스의 `resolve_normal_ct`도 응답을 본 적이 있으면(`IPS_SEEN_REPLY`) ESTABLISHED, 기대된 연결이면 RELATED, 아니면 NEW로 표시한다.
 
-```mermaid
-stateDiagram-v2
-    [*] --> NEW: first packet, no entry
-    NEW --> ESTABLISHED: reply direction seen
-    [*] --> RELATED: matches an expectation
-    RELATED --> ESTABLISHED: reply direction seen
-    ESTABLISHED --> [*]: timeout expires
-    NEW --> [*]: timeout expires
-```
+<StateDiagram
+  label="conntrack 항목의 상태 표시"
+  states={[
+    { id: "NEW" },
+    { id: "RELATED" },
+    { id: "ESTABLISHED", tone: "accent" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "NEW", label: "첫 패킷, 항목 없음" },
+    { from: "NEW", to: "ESTABLISHED", label: "응답 방향 패킷을 봄" },
+    { from: "[*]", to: "RELATED", label: "기대된 연결(expectation)과 일치" },
+    { from: "RELATED", to: "ESTABLISHED", label: "응답 방향 패킷을 봄" },
+    { from: "ESTABLISHED", to: "[*]", label: "타임아웃 만료" },
+    { from: "NEW", to: "[*]", label: "타임아웃 만료" },
+  ]}
+/>
 
 이 표시 덕분에 상태 기반 방화벽(stateful firewall)을 아주 짧게 쓸 수 있다. 아래 규칙 하나가 "내가 시작한 연결의 응답은 모두 통과"를 뜻한다.
 
@@ -168,17 +180,39 @@ cat /proc/sys/net/netfilter/nf_conntrack_count /proc/sys/net/netfilter/nf_conntr
 
 한도에 닿으면 무슨 일이 생기는지는 커널 소스의 `__nf_conntrack_alloc`에 그대로 있다. 새 항목을 만들 때마다 개수를 하나 올려 보고, 한도를 넘으면 먼저 자리를 비우려 한다.
 
-```mermaid
-flowchart TD
-    P[packet arrives] --> L{entry found for tuple?}
-    L -- yes --> E[use existing entry, packet passes]
-    L -- no --> A[allocate new entry, count plus 1]
-    A --> C{count above nf_conntrack_max?}
-    C -- no --> OK[create entry]
-    C -- yes --> D{evict non-ASSURED entries in up to 8 nearby buckets?}
-    D -- yes --> OK
-    D -- no --> X[log table full, dropping packet, drop]
-```
+<FlowSteps
+  label="conntrack 항목 할당과 테이블이 찼을 때의 처리"
+  steps={[
+    { title: "패킷 도착" },
+    {
+      title: "튜플에 해당하는 항목이 있는가",
+      branches: [
+        { label: "있음", result: "기존 항목 사용, 패킷 통과" },
+        { label: "없음" },
+      ],
+    },
+    { title: "새 항목 할당, 개수 +1" },
+    {
+      title: "개수가 nf_conntrack_max를 넘는가",
+      branches: [
+        { label: "아니오", goto: "create" },
+        { label: "예" },
+      ],
+    },
+    {
+      title: "근처 버킷 최대 8개에서 ASSURED가 아닌 항목을 비웠는가",
+      branches: [
+        {
+          label: "아니오",
+          result: "table full, dropping packet 로그 후 drop",
+          tone: "danger",
+        },
+        { label: "예" },
+      ],
+    },
+    { id: "create", title: "항목 생성", tone: "accent" },
+  ]}
+/>
 
 순서를 풀면 다음과 같다.
 
@@ -223,18 +257,27 @@ $$
 
 **Service의 ClusterIP.** [Service와 kube-proxy 글](/posts/dev/kubernetes/service-virtual-ip-kube-proxy/)에서 보듯 ClusterIP는 어떤 인터페이스에도 붙어 있지 않다. 출발 노드의 netfilter가 첫 패킷을 DNAT로 Pod IP로 바꾸고, conntrack이 그 매핑을 기억해 응답의 출발지를 ClusterIP로 되돌린다. 클라이언트는 자신이 ClusterIP와 대화한다고 믿는다.
 
-```mermaid
-sequenceDiagram
-    participant C as Client Pod
-    participant N as Node netfilter
-    participant S as Server Pod
-    C->>N: dst 10.96.0.10:80 ClusterIP
-    N->>N: NEW, pick endpoint, DNAT, record entry
-    N->>S: dst 10.244.2.7:8080
-    S->>N: reply src 10.244.2.7:8080
-    N->>N: match REPLY tuple, reverse NAT
-    N->>C: reply src 10.96.0.10:80
-```
+<SequenceTimeline
+  label="ClusterIP로 보낸 패킷의 DNAT와 역변환"
+  participants={[
+    { id: "C", label: "클라이언트 Pod" },
+    { id: "N", label: "노드 netfilter" },
+    { id: "S", label: "서버 Pod" },
+  ]}
+  items={[
+    { from: "C", to: "N", text: "dst 10.96.0.10:80 (ClusterIP)" },
+    {
+      from: "N",
+      to: "N",
+      text: "NEW, 엔드포인트 선택, DNAT, 항목 기록",
+      tone: "accent",
+    },
+    { from: "N", to: "S", text: "dst 10.244.2.7:8080" },
+    { from: "S", to: "N", text: "응답 src 10.244.2.7:8080", reply: true },
+    { from: "N", to: "N", text: "REPLY 튜플 일치, 역NAT", tone: "accent" },
+    { from: "N", to: "C", text: "응답 src 10.96.0.10:80", reply: true },
+  ]}
+/>
 
 **소스 IP 소실.** [externalTrafficPolicy 글](/posts/dev/kubernetes/external-traffic-policy-source-ip/)의 `Cluster` 정책에서는 요청을 받은 노드가 다른 노드의 Pod로 넘기면서 SNAT를 건다. 응답이 같은 노드를 거쳐 돌아와야 역변환이 되기 때문이다. 그 대가로 Pod는 클라이언트의 원래 IP 대신 노드 IP를 본다.
 

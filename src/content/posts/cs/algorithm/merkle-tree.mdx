@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:40:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "Merkle tree: 해시 트리로 어디가 다른지 찾기"
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: 해시 값 하나로 전체를 요약하는 Merkle tree가 포함 증명과 복제본 비교를 로그 시간에 해내는 원리와, 트리 모양 규칙의 허점이 낳은 CVE-2012-2459를 정리한다.
 order: 12
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -91,18 +95,27 @@ step  left              right             compute
 5     compare R' with the trusted R  ->  equal means d5 is in the tree
 ```
 
-```mermaid
-sequenceDiagram
-    participant V as 검증자 - R만 보유
-    participant P as 증명자 - 트리 전체 보유
-    V->>P: d5가 트리에 있는지 증명해 줘
-    P-->>V: d5 그리고 형제 해시 L4, N67, N0123
-    Note over V: L5 = H(d5)
-    Note over V: N45 = H(L4, L5)
-    Note over V: N4567 = H(N45, N67)
-    Note over V: R' = H(N0123, N4567)
-    Note over V: R'과 R이 같으면 포함 확인
-```
+<SequenceTimeline
+  label="Merkle 증명으로 d5의 포함 여부 확인"
+  participants={[
+    { id: "V", label: "검증자", detail: "R만 보유" },
+    { id: "P", label: "증명자", detail: "트리 전체 보유" },
+  ]}
+  items={[
+    { from: "V", to: "P", text: "d5가 트리에 있는지 증명해 줘" },
+    {
+      from: "P",
+      to: "V",
+      text: "d5 그리고 형제 해시 L4, N67, N0123",
+      reply: true,
+    },
+    { note: "L5 = H(d5)", over: "V", tone: "default" },
+    { note: "N45 = H(L4, L5)", over: "V", tone: "default" },
+    { note: "N4567 = H(N45, N67)", over: "V", tone: "default" },
+    { note: "R' = H(N0123, N4567)", over: "V", tone: "default" },
+    { note: "R'과 R이 같으면 포함 확인", over: "V" },
+  ]}
+/>
 
 두 가지를 짚어 둔다.
 
@@ -119,18 +132,36 @@ sequenceDiagram
 
 **Anti-entropy**는 복제본 사이의 차이를 주기적으로 찾아 맞추는 작업이다. Dynamo 논문(4.7절)은 노드가 맡은 키 범위(가상 노드 하나가 덮는 키 집합)마다 Merkle tree를 따로 유지하고, 두 노드가 공통으로 가진 범위의 루트부터 비교해 달라진 키만 동기화한다고 설명한다. 논문에서 리프는 개별 키 값의 해시다. 키가 수억 개면 리프도 수억 개가 되므로, 원문은 실제 구현에서 키 범위를 고정 개수로 나눠 범위 안 행들의 해시를 리프로 삼는 방식을 소개한다. 논문은 단점도 적는다. 노드가 들어오거나 나가면 많은 키 범위가 바뀌어 트리를 다시 계산해야 한다.
 
-```mermaid
-flowchart TD
-    A[루트 해시 비교] --> B{같은가}
-    B -- 같다 --> C[동기화 끝]
-    B -- 다르다 --> D[두 자식 해시 교환]
-    D --> E{각 자식이 같은가}
-    E -- 같다 --> F[그 하위 트리는 건너뜀]
-    E -- 다르다 --> G[그 자식으로 내려감]
-    G --> H{리프인가}
-    H -- 아니오 --> D
-    H -- 예 --> I[그 키 범위만 전송]
-```
+<FlowSteps
+  label="Merkle 트리로 두 복제본의 차이 찾기"
+  steps={[
+    { title: "루트 해시 비교" },
+    {
+      title: "같은가",
+      branches: [
+        { label: "같다", result: "동기화 끝" },
+        { label: "다르다" },
+      ],
+    },
+    { id: "exchange", title: "두 자식 해시 교환" },
+    {
+      title: "각 자식이 같은가",
+      branches: [
+        { label: "같다", result: "그 하위 트리는 건너뜀", tone: "muted" },
+        { label: "다르다" },
+      ],
+    },
+    { title: "그 자식으로 내려감" },
+    {
+      title: "리프인가",
+      branches: [
+        { label: "아니오", goto: "exchange" },
+        { label: "예" },
+      ],
+    },
+    { title: "그 키 범위만 전송", tone: "accent" },
+  ]}
+/>
 
 2절의 8블록 트리로 따라가 보자. 복제본 A와 B가 있고, B의 d5만 다르다고 하자. 포함 증명과 달리 여기서는 양쪽 모두 자기 데이터로 자기 트리를 미리 만들어 둔다. 그러니 N45도 각자 자기 L4, L5로 계산해 들고 있다. 주고받는 것은 데이터가 아니라 이렇게 계산된 해시뿐이다.
 

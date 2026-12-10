@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:01:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "대칭 암호의 운용 모드와 AEAD"
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: ECB, CBC, CTR이 각각 무엇을 막고 무엇을 못 막는지, 그리고 AEAD인 AES-GCM에서 nonce를 재사용하면 기밀성과 무결성이 함께 무너지는 이유를 단계별로 이해한다.
 order: 2
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -26,16 +30,31 @@ AES 같은 블록 암호(block cipher)는 키 하나로 정확히 16바이트 �
 - AEAD는 암호화만 할 때 생기는 문제를 어떻게 막는가?
 - GCM에서 nonce를 한 번만 재사용해도 왜 키 없이 위조가 가능한가?
 
-```mermaid
-flowchart LR
-    A[블록 암호 AES] --> B[운용 모드]
-    B --> C[ECB 결정적]
-    B --> D[CBC 체인]
-    B --> E[CTR 키스트림]
-    E --> F[AEAD GCM]
-    D -.패딩 오라클.-> G[검증 전 평문 노출]
-    F --> H[nonce 재사용 시 붕괴]
-```
+<FlowSteps
+  label="블록 암호에서 AEAD까지"
+  steps={[
+    { title: "블록 암호 AES" },
+    { title: "운용 모드" },
+    {
+      split: [
+        { steps: [{ title: "ECB", detail: "결정적" }] },
+        {
+          steps: [
+            { title: "CBC", detail: "체인" },
+            { title: "검증 전 평문 노출", via: "패딩 오라클", tone: "danger" },
+          ],
+        },
+        {
+          steps: [
+            { title: "CTR", detail: "키스트림" },
+            { title: "AEAD GCM", tone: "accent" },
+            { title: "nonce 재사용 시 붕괴", tone: "danger" },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 ## 1. ECB: 같은 블록은 같은 암호문이 된다
 
@@ -70,17 +89,17 @@ $$
 
 IV는 메시지마다 예측할 수 없는 값이어야 한다. 앞 블록의 결과가 다음 블록에 섞이므로 같은 평문 블록도 위치마다 다른 암호문이 된다. 대신 암호화는 앞 블록이 끝나야 다음 블록을 할 수 있어 순차적이다. 복호화는 앞 암호문 블록을 이미 모두 갖고 있으므로 블록마다 병렬로 할 수 있다.
 
-```mermaid
-flowchart LR
-    IV[IV] --> X1[XOR]
-    P1[P1] --> X1
-    X1 --> E1[E_K]
-    E1 --> C1[C1]
-    C1 --> X2[XOR]
-    P2[P2] --> X2
-    X2 --> E2[E_K]
-    E2 --> C2[C2]
-```
+<FlowSteps
+  label="CBC 암호화"
+  steps={[
+    { title: "XOR", inputs: ["IV", "P1"] },
+    { title: "E_K" },
+    { title: "C1", tone: "accent" },
+    { title: "XOR", inputs: ["P2"] },
+    { title: "E_K" },
+    { title: "C2", tone: "accent" },
+  ]}
+/>
 
 길이를 블록 배수로 맞추려면 끝에 바이트를 채우는 패딩(padding)이 필요하다. PKCS#7은 모자란 바이트 수 n을 값으로 하는 바이트를 n개 붙인다. 예를 들어 16바이트 블록에 13바이트가 남았다면 `03 03 03`을 붙이고, 길이가 이미 16의 배수면 `10`(16)을 16개 붙인 블록 하나를 더한다. 이 패딩이 문제를 만든다. 복호화하는 쪽이 패딩이 틀렸다는 사실과 다른 오류를 구별되게 응답하면(오류 코드나 응답 시간), 공격자는 앞 블록의 바이트를 바꿔 가며 보내는 것만으로 평문을 한 바이트씩 복원한다. 바이트 하나에 최대 256번의 질의면 된다. 이를 패딩 오라클(padding oracle) 공격이라 하고 Vaudenay가 2002년에 제시했다. 원인은 복호화한 뒤에야 검증하는 순서다.
 
@@ -132,18 +151,44 @@ T  : authentication tag
 
 AD(associated data)는 암호화하지 않지만 위조는 막아야 하는 값이다. 헤더, 레코드 번호, 오브젝트 경로 같은 것이 그렇다. `Open`은 태그 검증이 끝나기 전에는 평문을 한 바이트도 내놓지 않는다. 그래서 패딩 오라클처럼 복호화 결과로 새는 정보가 원천적으로 차단된다. 먼저 암호화한 뒤 암호문에 MAC을 붙이고, 받는 쪽은 MAC부터 확인하는 Encrypt-then-MAC 방식을 하나의 원시 연산으로 묶은 것으로 이해하면 된다. MAC 자체는 [앞 글](/posts/cs/security/hash-mac-hmac/)에서 다뤘다. TLS 1.3은 AEAD 알고리즘만 허용한다(RFC 8446).
 
-```mermaid
-sequenceDiagram
-    participant S as 송신자
-    participant R as 수신자
-    S->>R: nonce, 암호문, 태그, AD
-    R->>R: 태그 검증 먼저
-    alt 태그 일치
-        R->>R: 복호화해 평문 반환
-    else 태그 불일치
-        R->>R: 평문 없이 실패 반환
-    end
-```
+<SequenceTimeline
+  label="AEAD 복호화는 태그 검증이 먼저다"
+  participants={[
+    { id: "S", label: "송신자" },
+    { id: "R", label: "수신자" },
+  ]}
+  items={[
+    { from: "S", to: "R", text: "nonce, 암호문, 태그, AD" },
+    { from: "R", to: "R", text: "태그 검증 먼저" },
+    {
+      frame: "alt",
+      sections: [
+        {
+          label: "태그 일치",
+          items: [
+            {
+              from: "R",
+              to: "R",
+              text: "복호화해 평문 반환",
+              tone: "accent",
+            },
+          ],
+        },
+        {
+          label: "태그 불일치",
+          items: [
+            {
+              from: "R",
+              to: "R",
+              text: "평문 없이 실패 반환",
+              tone: "danger",
+            },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 ## 5. GCM: CTR에 GHASH 태그를 붙인다
 
@@ -186,16 +231,31 @@ $$
 
 오른쪽은 공격자가 아는 계수로 이뤄진, $H$에 대한 다항식이다. 이 다항식의 근을 구하면 $H$ 후보가 몇 개로 좁혀지고(Joux의 forbidden attack, 2006), $H$를 알면 그 키와 nonce로 임의 메시지의 유효한 태그를 만들 수 있다. 키를 몰라도 무결성이 무너진다는 점이 CBC나 CTR의 IV 실수보다 훨씬 치명적이다.
 
-```mermaid
-flowchart TD
-    A[같은 키와 nonce로 두 메시지] --> B[암호문 XOR = 평문 XOR]
-    A --> C[두 태그 XOR로 마스크 상쇄]
-    B --> D[기밀성 상실]
-    C --> E[H에 대한 다항식 근 계산]
-    E --> F[H 복원]
-    F --> G[임의 태그 위조]
-    G --> H[무결성 상실]
-```
+<FlowSteps
+  label="GCM에서 nonce를 재사용하면 무너지는 두 가지"
+  steps={[
+    { title: "같은 키와 nonce로 두 메시지" },
+    {
+      split: [
+        {
+          steps: [
+            { title: "암호문 XOR = 평문 XOR" },
+            { title: "기밀성 상실", tone: "danger" },
+          ],
+        },
+        {
+          steps: [
+            { title: "두 태그 XOR로 마스크 상쇄" },
+            { title: "H에 대한 다항식 근 계산" },
+            { title: "H 복원" },
+            { title: "임의 태그 위조" },
+            { title: "무결성 상실", tone: "danger" },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 실제 사례가 있다. Böck 등의 "Nonce-Disrespecting Adversaries"(2016)는 인터넷 전역의 HTTPS 서버를 조사해 AES-GCM nonce를 반복하는 서버 184대를 찾았다. 여기에는 대기업, 금융기관, 신용카드 회사가 포함되었고, 이들 연결의 인증이 완전히 깨져 응답에 내용을 주입하는 개념 증명을 보였다. 또 무작위 nonce를 쓰는 서버 7만 대 이상은 한 연결에서 많은 데이터를 보내면 재사용 위험이 있다고 보고했다.
 

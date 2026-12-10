@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:21:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: ISA와 CISC vs RISC - x86-64와 AArch64, 명령어 인코딩, exec format error
 featured: false
 draft: false
@@ -12,6 +13,8 @@ tags:
 description: x86-64와 AArch64의 명령어 인코딩, 디코드, 메모리 모델 차이를 비교하고, 이 차이가 컨테이너의 exec format error로 드러나는 경로를 따라간다.
 order: 5
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 
 ## 개요
 
@@ -104,16 +107,32 @@ x86은 연산 명령어가 메모리를 직접 읽고 쓴다. AArch64는 **load/
 
 복잡한 가변 길이 명령어를 그대로 파이프라인에 흘리면 단계마다 처리 시간이 들쭉날쭉해 파이프라이닝과 비순차 실행이 어렵다. 그래서 현대 x86 코어는 명령어를 내부의 단순하고 균일한 **μop**(micro-operation, 마이크로 연산)으로 쪼개서 실행한다. 길이 판별과 디코드 비용을 줄이려고 디코드된 μop를 **μop cache**에 둔다.
 
-```mermaid
-flowchart LR
-  A["x86 variable length instructions"] --> B["Length detection and decode"]
-  B --> C["uops"]
-  C --> D["uop cache"]
-  D --> E["Out of order backend"]
-  C --> E
-  F["AArch64 fixed 4B instructions"] --> G["Simple decode"]
-  G --> E
-```
+<FlowSteps
+  label="x86과 AArch64의 디코드 경로"
+  steps={[
+    {
+      split: [
+        {
+          label: "x86",
+          steps: [
+            { title: "가변 길이 명령어" },
+            { title: "길이 판별과 디코드" },
+            { title: "μop" },
+            {
+              title: "μop cache",
+              detail: "μop가 캐시를 거치지 않고 바로 백엔드로 가기도 한다",
+            },
+          ],
+        },
+        {
+          label: "AArch64",
+          steps: [{ title: "고정 4바이트 명령어" }, { title: "단순한 디코드" }],
+        },
+      ],
+    },
+    { title: "비순차 실행 백엔드", tone: "accent" },
+  ]}
+/>
 
 결과적으로 x86의 내부는 RISC처럼 움직이고, ISA는 오래된 바이너리와의 호환을 위한 프런트엔드 계층이 된다. AArch64는 디코드가 단순해서 디코더 폭을 넓히는 데 유리하다. 대부분 명령어가 1:1에 가까운 단순 매핑으로 실행되고 일부는 분해되거나 융합된다.
 
@@ -163,16 +182,42 @@ execve: e_machine does not match this CPU -> ENOEXEC ("exec format error")
 
 OCI 레지스트리에서 하나의 태그는 **image index**(Docker 문서의 manifest list와 같은 역할)를 가리킬 수 있고, 이 index가 플랫폼별 manifest 여러 개를 가리킨다. 이미지를 pull하면 런타임이 자기 플랫폼에 맞는 manifest를 고른다. index에 자기 플랫폼이 없으면 pull 단계에서 실패하지만, index 없이 manifest 하나만 있는 단일 아키 이미지는 그대로 받아 와서 실행 단계에서야 문제가 드러난다.
 
-```mermaid
-flowchart TD
-  T["Tag myapp:1.0"] --> I["image index"]
-  I --> A["linux amd64 manifest"]
-  I --> B["linux arm64 manifest"]
-  N["arm64 node: containerd"] --> I
-  B --> R["runc execve: e_machine 183, OK"]
-  S["Single manifest, no index: amd64 only"] --> X["arm64 node pulls it anyway"]
-  X --> E["execve: e_machine 62, ENOEXEC"]
-```
+<FlowSteps
+  label="arm64 노드에서 이미지를 받아 실행하는 두 경우"
+  steps={[
+    {
+      split: [
+        {
+          label: "image index가 있는 태그",
+          steps: [
+            { title: "태그 myapp:1.0" },
+            {
+              title: "image index",
+              detail: "linux amd64 manifest와 linux arm64 manifest를 가리킴",
+            },
+            {
+              title: "linux arm64 manifest",
+              via: "arm64 노드의 containerd가 고름",
+            },
+            {
+              title: "runc execve: e_machine 183, 정상 실행",
+              tone: "accent",
+            },
+          ],
+        },
+        {
+          label: "index 없는 단일 manifest",
+          tone: "danger",
+          steps: [
+            { title: "manifest 하나뿐", detail: "amd64 전용" },
+            { title: "arm64 노드가 그래도 pull" },
+            { title: "execve: e_machine 62, ENOEXEC", tone: "danger" },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 Apple Silicon 노트북에서 빌드한 arm64 전용 이미지를 amd64 노드에 배포하면(반대도 같다) 컨테이너가 시작하자마자 종료된다. 로그에는 `exec /app: exec format error` 한 줄만 남고 Pod는 CrashLoopBackOff로 간다. 컨테이너 런타임이 이 바이너리를 어떻게 `execve`까지 가져가는지는 [kubelet, CRI, containerd, runc](/posts/dev/kubernetes/kubelet-cri-containerd-runc/)에서 다룬다. 확인과 해결은 다음 순서다. 클러스터 준비는 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를 참고한다.
 

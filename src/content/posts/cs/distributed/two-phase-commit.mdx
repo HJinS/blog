@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T06:15:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: 2단계 커밋(2PC)과 코디네이터 장애의 블로킹
 featured: false
 draft: false
@@ -124,19 +125,27 @@ A은행 DB에 있는 계좌에서 10,000원을 빼서 B은행 DB에 있는 계�
 
 이체 예시를 다시 따라가되, 이번에는 5ms에 두 참여자가 `YES`를 보낸 직후, 결정이 전달되기 전에 코디네이터 서버가 죽는다.
 
-```mermaid
-sequenceDiagram
-    participant C as 코디네이터
-    participant A as 참여자 A
-    participant B as 참여자 B
-    C->>A: PREPARE
-    C->>B: PREPARE
-    Note over A,B: PREPARED 로그 기록 + 락 유지
-    A-->>C: YES
-    B-->>C: YES
-    Note over C: 크래시 (결정 전달 전)
-    Note over A,B: COMMIT도 ABORT도 오지 않는다. in-doubt 상태로 락을 쥔 채 대기
-```
+<SequenceTimeline
+  label="코디네이터가 결정 전에 죽은 경우"
+  participants={[
+    { id: "C", label: "코디네이터" },
+    { id: "A", label: "참여자 A" },
+    { id: "B", label: "참여자 B" },
+  ]}
+  items={[
+    { from: "C", to: "A", text: "PREPARE" },
+    { from: "C", to: "B", text: "PREPARE" },
+    { note: "PREPARED 로그 기록 + 락 유지", over: ["A", "B"] },
+    { from: "A", to: "C", text: "YES", reply: true },
+    { from: "B", to: "C", text: "YES", reply: true },
+    { note: "크래시 (결정 전달 전)", over: "C", tone: "danger" },
+    {
+      note: "COMMIT도 ABORT도 오지 않는다. in-doubt 상태로 락을 쥔 채 대기",
+      over: ["A", "B"],
+      tone: "danger",
+    },
+  ]}
+/>
 
 참여자 A의 입장에서 가능한 선택지를 따져 보자.
 
