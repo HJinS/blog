@@ -65,6 +65,13 @@
         @apply border-border border p-2;
       }
 
+      /* Long words and inline code may break so tables fit narrow screens. */
+      th,
+      td,
+      code {
+        @apply wrap-anywhere;
+      }
+
       th {
         @apply py-1.5;
       }
