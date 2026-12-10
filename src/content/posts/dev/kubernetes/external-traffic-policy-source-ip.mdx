@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:33:00.000Z
+modDatetime: 2026-12-10T11:20:00.000Z
 title: "외부 트래픽과 externalTrafficPolicy, 소스 IP가 사라지는 이유"
 featured: false
 draft: false
@@ -12,6 +13,10 @@ tags:
 description: NodePort와 LoadBalancer로 들어온 외부 트래픽이 Cluster 정책에서는 SNAT으로 소스 IP를 잃고 Local 정책에서는 헬스체크에 기대어 IP를 지키는 과정을 정리한다.
 order: 25
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
 
 ## 개요
 
@@ -27,15 +32,47 @@ NodePort Service는 모든 노드의 같은 포트(기본 30000-32767)에서 요
 
 문제는 그 노드에 Pod가 있다는 보장이 없다는 점이다. 받은 노드가 패킷을 어떻게 처리할지 정하는 필드가 `externalTrafficPolicy`다.
 
-```mermaid
-flowchart LR
-    C[외부 클라이언트] --> LB[외부 LB]
-    LB --> N1[node1 NodePort]
-    LB --> N2[node2 NodePort]
-    N1 --> P[Pod on node1]
-    N2 -. Cluster 정책은 다른 노드로 전달 .-> P
-    N2 -. Local 정책은 로컬 Pod 없으면 DROP .-> X[DROP]
-```
+<BlockDiagram
+  label="외부 트래픽이 노드와 Pod에 닿는 경로"
+  items={[
+    { title: "외부 클라이언트" },
+    { link: "" },
+    { title: "외부 LB" },
+    { link: "" },
+    {
+      row: [
+        {
+          group: "node1",
+          items: [
+            { title: "node1 NodePort" },
+            { link: "" },
+            { id: "pod", title: "node1의 Pod", tone: "accent" },
+          ],
+        },
+        {
+          group: "node2",
+          items: [
+            { id: "n2", title: "node2 NodePort" },
+            {
+              link: "Local 정책",
+              detail: "로컬 Pod가 없으면",
+              dashed: true,
+            },
+            { title: "DROP", tone: "danger" },
+          ],
+        },
+      ],
+    },
+  ]}
+  connections={[
+    {
+      from: "n2",
+      to: "pod",
+      label: "Cluster 정책은 다른 노드로 전달",
+      dashed: true,
+    },
+  ]}
+/>
 
 | 정책 | 어디로 보내나 | 소스 IP | 대가 |
 |---|---|---|---|
@@ -75,20 +112,35 @@ for ip in $W1 $W2; do docker exec ext curl -s --max-time 2 http://$ip:30080/clie
 
 iptables 모드 기준으로 외부 진입 트래픽은 nat 테이블의 `KUBE-NODEPORTS`가 잡아 `KUBE-EXT-해시` 체인으로 보낸다. 이 체인이 정책별 분기점이다. 체인 이름과 규칙 문구는 kube-proxy 버전과 설정에 따라 조금씩 다를 수 있다.
 
-```mermaid
-flowchart TD
-    A[nat PREROUTING] --> B[KUBE-SERVICES]
-    B --> C[KUBE-NODEPORTS dport 30080]
-    C --> D[KUBE-EXT 정책별 분기]
-    D -->|Cluster| E[KUBE-MARK-MASQ 표시만]
-    E --> F[KUBE-SVC 모든 Ready 엔드포인트]
-    D -->|Local, Pod 출발| F
-    D -->|Local, 노드 자신 출발| G[MARK-MASQ 후 KUBE-SVC]
-    D -->|Local, 외부 출발| H[KUBE-SVL 로컬 엔드포인트만]
-    F --> I[KUBE-SEP DNAT 후 Pod IP]
-    H --> I
-    I --> J[nat POSTROUTING 표시된 패킷만 MASQUERADE]
-```
+<FlowSteps
+  label="iptables 모드에서 두 정책이 갈라지는 체인"
+  steps={[
+    { title: "nat PREROUTING" },
+    { title: "KUBE-SERVICES" },
+    { title: "KUBE-NODEPORTS dport 30080" },
+    {
+      title: "KUBE-EXT 정책별 분기",
+      branches: [
+        { label: "Cluster" },
+        { label: "Local, Pod 출발", goto: "svc" },
+        {
+          label: "Local, 노드 자신 출발",
+          result: "MARK-MASQ 후 KUBE-SVC",
+        },
+        { label: "Local, 외부 출발", goto: "svl", tone: "accent" },
+      ],
+    },
+    { title: "KUBE-MARK-MASQ 표시만" },
+    {
+      id: "svc",
+      title: "KUBE-SVC 모든 Ready 엔드포인트",
+      branches: [{ goto: "sep" }],
+    },
+    { id: "svl", title: "KUBE-SVL 로컬 엔드포인트만", tone: "accent" },
+    { id: "sep", title: "KUBE-SEP DNAT 후 Pod IP" },
+    { title: "nat POSTROUTING 표시된 패킷만 MASQUERADE" },
+  ]}
+/>
 
 핵심은 두 가지다.
 
@@ -111,18 +163,28 @@ Local에서는 "이 노드가 트래픽을 받을 수 있는가"가 노드의 �
 
 kube-proxy는 이 포트에서 HTTP를 받아, 이 노드의 Ready 로컬 엔드포인트가 1개 이상이면 200, 없으면 503을 돌려준다. 규칙(커널)과 헬스체크(사용자 공간)가 같은 EndpointSlice에서 나오므로 둘이 어긋나지 않는다.
 
-```mermaid
-sequenceDiagram
-    participant LB as 외부 LB
-    participant N1 as node1 kube-proxy
-    participant N2 as node2 kube-proxy
-    LB->>N1: GET healthCheckNodePort/healthz
-    N1-->>LB: 200 (localEndpoints 1)
-    LB->>N2: GET healthCheckNodePort/healthz
-    N2-->>LB: 503 (localEndpoints 0)
-    Note over LB: node2를 대상에서 제외
-    LB->>N1: 이후 트래픽은 node1로만
-```
+<SequenceTimeline
+  label="healthCheckNodePort로 로컬 엔드포인트가 없는 노드를 빼는 과정"
+  participants={[
+    { id: "LB", label: "외부 LB" },
+    { id: "N1", label: "node1 kube-proxy" },
+    { id: "N2", label: "node2 kube-proxy" },
+  ]}
+  items={[
+    { from: "LB", to: "N1", text: "GET healthCheckNodePort/healthz" },
+    { from: "N1", to: "LB", text: "200 (localEndpoints 1)", reply: true },
+    { from: "LB", to: "N2", text: "GET healthCheckNodePort/healthz" },
+    {
+      from: "N2",
+      to: "LB",
+      text: "503 (localEndpoints 0)",
+      reply: true,
+      tone: "danger",
+    },
+    { note: "node2를 대상에서 제외", over: "LB" },
+    { from: "LB", to: "N1", text: "이후 트래픽은 node1로만" },
+  ]}
+/>
 
 ```bash
 # Local로 바꾸면 healthCheckNodePort가 생기고, 노드마다 응답이 다르다

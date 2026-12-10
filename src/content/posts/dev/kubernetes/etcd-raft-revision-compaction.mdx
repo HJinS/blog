@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:07:00.000Z
+modDatetime: 2026-12-10T11:20:00.000Z
 title: "etcd 쓰기 경로와 revision: Raft 복제, compaction, defrag, NOSPACE"
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: etcd가 쓰기 하나를 Raft로 복제하고 revision을 붙여 bbolt에 쌓는 과정과, compaction 후에도 파일이 줄지 않아 NOSPACE가 걸리는 이유, 복구 순서를 따라가 본다.
 order: 5
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -61,20 +65,29 @@ key demo   create v=1   patch v=2    (other key)  patch v=3
 
 핵심 아이디어는 이렇다. 쓰기는 리더 한 곳에서만 받고, 과반이 로그에 기록해야 commit이며, commit된 뒤에야 MVCC 계층이 revision을 올린다.
 
-```mermaid
-sequenceDiagram
-    participant A as kube-apiserver
-    participant L as etcd leader
-    participant F as etcd followers
-    participant S as MVCC and bbolt
-    A->>L: 1. Txn(PUT, compare mod_revision)
-    L->>L: 2. append to WAL and fsync
-    L->>F: 3. AppendEntries
-    F-->>L: 4. ack (majority reached = commit)
-    L->>S: 5. apply: revision + 1, write new version
-    L-->>A: 6. response with new revision
-    S-->>A: 7. watch event to apiserver cache
-```
+<SequenceTimeline
+  label="쓰기 하나가 etcd를 지나는 순서"
+  participants={[
+    { id: "A", label: "kube-apiserver" },
+    { id: "L", label: "etcd 리더" },
+    { id: "F", label: "etcd 팔로워" },
+    { id: "S", label: "MVCC와 bbolt" },
+  ]}
+  items={[
+    { from: "A", to: "L", text: "Txn(PUT, compare mod_revision)" },
+    { from: "L", to: "L", text: "WAL에 추가하고 fsync" },
+    { from: "L", to: "F", text: "AppendEntries" },
+    { from: "F", to: "L", text: "ack (과반 도달 = commit)", reply: true },
+    { from: "L", to: "S", text: "apply: revision + 1, 새 버전 쓰기" },
+    { from: "L", to: "A", text: "새 revision과 함께 응답", reply: true },
+    {
+      from: "S",
+      to: "A",
+      text: "apiserver 캐시로 watch 이벤트",
+      reply: true,
+    },
+  ]}
+/>
 
 단계별로 풀면 이렇다.
 
@@ -156,18 +169,27 @@ defrag에는 운영상 주의점이 있다.
 
 compaction 직후에도 파일 크기는 그대로이므로 한도 계산은 바뀌지 않는다. 복구 순서는 이렇다.
 
-```mermaid
-flowchart TD
-    A[NOSPACE alarm raised] --> B[check dbSize vs dbSizeInUse]
-    B --> C[count keys by kind, find the cause]
-    C --> D[delete or stop the runaway objects]
-    D --> E[compact to current revision]
-    E --> F[defrag each member]
-    F --> G[alarm disarm]
-    G --> H[try a write]
-    H -->|ok| I[fix the root cause]
-    H -->|still NOSPACE| C
-```
+<FlowSteps
+  label="NOSPACE 알람 복구 순서"
+  steps={[
+    { title: "NOSPACE 알람 발생", tone: "danger" },
+    { title: "dbSize와 dbSizeInUse 비교" },
+    { id: "cause", title: "종류별 키 개수를 세어 원인 찾기" },
+    { title: "폭증한 오브젝트를 지우거나 멈춤" },
+    { title: "현재 revision까지 compact" },
+    { title: "멤버마다 defrag" },
+    { title: "alarm disarm" },
+    {
+      title: "쓰기 시도",
+      kind: "step",
+      branches: [
+        { label: "성공" },
+        { label: "여전히 NOSPACE", goto: "cause", tone: "danger" },
+      ],
+    },
+    { title: "근본 원인 수정" },
+  ]}
+/>
 
 원문 실습은 etcd static pod 매니페스트에서 quota를 32MiB로 낮추고 700,000바이트짜리 ConfigMap을 반복해서 만들어 이 상태를 일부러 만든다. 반드시 실습용 kind 클러스터에서만 한다. 알람이 걸리면 `etcdctl alarm list`에 `alarm:NOSPACE`가 보이고, ConfigMap을 지우고 현재 revision까지 compact한 뒤 아래 두 단계로 마무리한다.
 

@@ -145,13 +145,17 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 | 구성 요소와 그 묶음(클러스터, 노드, 계층)과 그 사이의 연결 | `BlockDiagram` | `graph` + `subgraph` |
 
 - `FlowSteps.astro`: 위에서 아래로 가는 단계(번호가 붙음)와 판단.
-  - `branches`가 2개 이상이면 판단(마름모)이 됩니다. 이어지는 가지 하나는 아래 연결선에, 나머지는 오른쪽(좁은 화면은 아래)에 결과(`result`)나 다른 단계로 이동(`goto`, 대상 단계의 `id`)으로 표시합니다. 가지가 하나뿐이면 판단이 아니라 연결선 라벨(이어지는 가지)이나 되돌아가는 화살표(`goto`)입니다. 판단 모양을 직접 정하려면 `kind: "decision"`을 줍니다.
+  - `branches`가 2개 이상이면 판단(마름모)이 됩니다. 이어지는 가지 하나는 아래 연결선에, 나머지는 오른쪽(좁은 화면은 아래)에 결과(`result`)나 다른 단계로 이동(`goto`, 대상 단계의 `id`)으로 표시합니다. 가지가 하나뿐이면 판단이 아니라 연결선 라벨(이어지는 가지)이나 되돌아가는 화살표(`goto`)입니다. 판단 모양을 직접 정하려면 `kind: "decision"`을, 분기가 있어도 네모 단계로 두려면 `kind: "step"`을 줍니다.
+  - 가지의 `label`은 생략할 수 있습니다. 라벨 없는 이어지는 가지 `{}`는 그냥 선이고, `{ goto: "id" }`는 라벨 없는 이동입니다. 원본 그림의 실패 출구만 있는 네모 단계(`인증 --실패--> 401`)는 `kind: "step"`, `branches: [{}, { label: "실패", result: "401" }]`로 씁니다.
+  - 순환(reconcile 루프 같은 것)은 마지막 단계에 `branches: [{ label: "...", goto: "첫 단계 id" }]`를 둡니다.
+  - `end: true`: 그 단계에서 경로가 끝납니다(끝 표시를 그리고 다음 단계와 선을 잇지 않음). 끝나는 지점이 여러 개인 그래프를 한 줄로 펼칠 때 씁니다. 다음 단계는 다른 단계의 `goto`로 들어옵니다. 이어지는 가지와 함께 쓰면 오류입니다. 모든 가지가 `result`나 `goto`로 나가는 단계 다음에도 선 없이 간격만 둡니다.
   - `inputs`: 옆에서 들어오는 입력(키, 메시지 같은 것)을 칩으로 보여 줍니다.
+  - `outputs`: 경로를 벗어나지 않고 옆으로 나가는 호출(어드미션 단계가 부르는 웹훅 같은 것)을 점선 칩으로 보여 줍니다. 갈래나 출구가 아닙니다.
   - `{ split: [갈래, ...] }`: 갈래 2개 이상을 나란히(좁은 화면은 나무 모양으로) 놓습니다. 갈래는 `{ label?, tone?, steps: [{ title, detail?, tone?, via? }] }`이고, `via`는 그 단계로 들어가는 선의 라벨입니다. 갈래 단계에는 번호가 없습니다. split 다음에 단계가 있으면 갈래가 그 단계로 합쳐지고, 없으면 각자 끝납니다. 첫 항목이 split이면 들어오는 선 없이 시작합니다(독립된 두 흐름 비교). split 두 개를 연달아 둘 수는 없습니다.
-  - `tone`: `default`, `accent`, `danger`, `muted`. 사용 예: `serviceaccount-projected-token.mdx` 4절, `fork-copy-on-write.mdx`(갈래 합류), `failure-detectors.mdx` 1절(갈래 4개), `hash-mac-hmac.mdx`(입력)
-- `SequenceTimeline.astro`: 참여자(열)와 시간 순서 메시지(행). 메시지는 `{ from, to, text, reply?, tone? }`(`from`과 `to`가 같으면 자기 호출, 마지막 열이면 왼쪽으로 돎), 메모는 `{ note, over, tone? }`(`over`는 참여자 1명 또는 `[시작, 끝]`, 기본 `accent`)입니다. `{ frame: "alt" | "opt" | "loop" | "par", sections: [{ label, items }] }`는 mermaid의 `alt`/`else` 같은 구간 상자이고 안에는 메시지와 메모만 넣습니다(중첩 불가). 메시지 번호는 구간을 지나도 이어집니다. 열이 좁아지면 카드 안에서 가로로 스크롤됩니다. 사용 예: `two-phase-commit.mdx` 2절, `symmetric-cipher-modes-aead.mdx`(alt), `kafka-architecture-fundamentals.mdx`(alt 3갈래)
+  - `tone`: `default`, `accent`, `danger`, `muted`. 사용 예: `serviceaccount-projected-token.mdx` 4절, `fork-copy-on-write.mdx`(갈래 합류), `failure-detectors.mdx` 1절(갈래 4개), `hash-mac-hmac.mdx`(입력), `apiserver-request-flow.mdx` 1절(실패 출구), 4절(`outputs`), `controller-informer-workqueue.mdx` 1절(순환), `deployment-rolling-update.mdx` 5절(`end`), `cluster-dns-ndots-coredns.mdx` 2절(끝이 여러 개인 그래프)
+- `SequenceTimeline.astro`: 참여자(열)와 시간 순서 메시지(행). 메시지는 `{ from, to, text, reply?, lost?, tone? }`(`from`과 `to`가 같으면 자기 호출, 마지막 열이면 왼쪽으로 돎, `lost: true`는 도달하지 못한 메시지로 화살촉 대신 ×를 그림, mermaid의 `--x`), 메모는 `{ note, over, tone? }`(`over`는 참여자 1명 또는 `[시작, 끝]`, 기본 `accent`)입니다. `{ frame: "alt" | "opt" | "loop" | "par", sections: [{ label, items }] }`는 mermaid의 `alt`/`else` 같은 구간 상자이고 안에는 메시지와 메모만 넣습니다(중첩 불가). 메시지 번호는 구간을 지나도 이어집니다. 열이 좁아지면 카드 안에서 가로로 스크롤됩니다. 사용 예: `two-phase-commit.mdx` 2절, `symmetric-cipher-modes-aead.mdx`(alt), `kafka-architecture-fundamentals.mdx`(alt 3갈래), `cluster-dns-ndots-coredns.mdx` 4절(`lost`)
 - `StateDiagram.astro`: 상태마다 카드 하나에 그 상태에서 나가는 전이(대상 상태와 조건)를 나열합니다. `states: [{ id, label?, detail?, tone? }]`, `transitions: [{ from, to, label? }]`이고, `"[*]"`는 `from`이면 시작, `to`면 종료입니다(mermaid와 같음). 사용 예: `raft-consensus.mdx`, `nat-conntrack.mdx`(시작 상태 2개)
-- `BlockDiagram.astro`: 위에서 아래로 쌓는 구조도. `items`에 넣는 항목은 네 가지입니다. 상자 `{ title, tag?, detail?, lines?, tone? }`, 묶음 `{ group, detail?, tone?, items }`(안에 다시 항목을 넣음), 가로 줄 `{ row: [상자나 묶음, ...] }`(좁은 화면에서 줄바꿈), 화살표 `{ link, detail?, dashed?, direction? }`(`down` 기본, `up`, `both`)입니다. 화살표는 바로 위와 바로 아래 항목을 잇기 때문에 두 항목 사이에만 둘 수 있습니다. 같은 줄 안의 상자끼리 잇는 선은 없으니, 필요하면 `detail`에 적습니다. 사용 예: `kafka-architecture-fundamentals.mdx` 3절
+- `BlockDiagram.astro`: 위에서 아래로 쌓는 구조도. `items`에 넣는 항목은 네 가지입니다. 상자 `{ title, tag?, detail?, lines?, tone? }`, 묶음 `{ group, detail?, tone?, items }`(안에 다시 항목을 넣음), 가로 줄 `{ row: [상자나 묶음, ...] }`(좁은 화면에서 줄바꿈), 화살표 `{ link, detail?, dashed?, direction? }`(`down` 기본, `up`, `both`)입니다. 화살표는 바로 위와 바로 아래 항목을 잇기 때문에 두 항목 사이에만 둘 수 있습니다(`link: ""`이면 라벨 없는 화살표). 이웃이 아닌 상자끼리의 연결(같은 줄의 옆 상자, 다른 묶음의 상자)은 상자에 `id`를 주고 `connections={[{ from, to, label?, dashed? }]}`로 적습니다. 선을 긋는 대신 출발 상자에 `→ 대상`, 도착 상자에 `← 출발`을 라벨과 함께 표시합니다. 없는 id, 중복 id, 자기 자신으로의 연결은 빌드 오류입니다. 사용 예: `kafka-architecture-fundamentals.mdx` 3절, `deployment-rolling-update.mdx` 1절, `external-traffic-policy-source-ip.mdx` 1절(`connections`)
 - 공통 props: `label`(캡션이 없을 때 스크린 리더용 이름), `caption`(도표 아래 짧은 설명).
 
 ```mdx
@@ -217,9 +221,12 @@ import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
     { link: "HTTPS" },
     {
       group: "클러스터",
-      items: [{ row: [{ title: "노드 1" }, { title: "노드 2" }] }],
+      items: [
+        { row: [{ id: "n1", title: "노드 1" }, { id: "n2", title: "노드 2" }] },
+      ],
     },
   ]}
+  connections={[{ from: "n2", to: "n1", label: "다른 노드로 전달", dashed: true }]}
 />
 ```
 

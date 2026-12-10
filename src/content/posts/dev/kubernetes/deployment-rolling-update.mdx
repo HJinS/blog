@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:19:00.000Z
-modDatetime: 2026-12-10T08:52:00.000Z
+modDatetime: 2026-12-10T11:20:00.000Z
 title: Deployment 롤링 업데이트와 ReplicaSet, 롤백
 featured: false
 draft: false
@@ -16,6 +16,9 @@ postLayout: wide
 ---
 
 import RollingUpdateBoard from "@/components/interactive/k8s-board/rolling-update/RollingUpdateBoard";
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
 
 
 ## 개요
@@ -30,18 +33,48 @@ Deployment는 Pod를 직접 만들지 않는다. Pod 템플릿 하나마다 **Re
 
 템플릿 버전마다 RS를 따로 두면 "버전별 Pod 집합"이 독립된 오브젝트가 된다. 그러면 롤링 업데이트는 두 RS의 `replicas`를 조절하는 문제로 단순해지고, 옛 RS를 지우지 않고 `replicas: 0`으로 남겨 두는 것만으로 롤백 지점이 보관된다. RS는 "N개를 유지한다"만, Deployment는 "버전을 전환한다"만 책임지는 분리다. Deployment의 버전 기록은 별도 저장소가 아니라 남아 있는 RS 그 자체다.
 
-```mermaid
-flowchart TD
-  D["Deployment web: replicas 4, template image v2"]
-  R1["RS web-6d8f9 (old): image v1, revision 1, replicas 4 to 0"]
-  R2["RS web-7c4b2 (new): image v2, revision 2, replicas 0 to 4"]
-  P1["Pod web-6d8f9-xxxxx: pod-template-hash=6d8f9"]
-  P2["Pod web-7c4b2-yyyyy: pod-template-hash=7c4b2"]
-  D --> R1
-  D --> R2
-  R1 --> P1
-  R2 --> P2
-```
+<BlockDiagram
+  label="Deployment, ReplicaSet, Pod의 세 층"
+  items={[
+    {
+      title: "Deployment web",
+      detail: "replicas 4, template image v2",
+      tone: "accent",
+    },
+    { link: "" },
+    {
+      row: [
+        {
+          title: "RS web-6d8f9",
+          tag: "old",
+          lines: ["image v1", "revision 1", "replicas 4에서 0으로"],
+          tone: "muted",
+        },
+        {
+          title: "RS web-7c4b2",
+          tag: "new",
+          lines: ["image v2", "revision 2", "replicas 0에서 4로"],
+          tone: "accent",
+        },
+      ],
+    },
+    { link: "" },
+    {
+      row: [
+        {
+          title: "Pod web-6d8f9-xxxxx",
+          detail: "pod-template-hash=6d8f9",
+          tone: "muted",
+        },
+        {
+          title: "Pod web-7c4b2-yyyyy",
+          detail: "pod-template-hash=7c4b2",
+          tone: "accent",
+        },
+      ],
+    },
+  ]}
+/>
 
 RS 이름 끝과 Pod 라벨의 `pod-template-hash`는 같은 값이다. 이 값이 각 RS의 셀렉터에 추가되므로 한 RS가 다른 버전 RS의 Pod를 자기 것으로 잡지 않는다.
 
@@ -132,16 +165,28 @@ kubectl get rs -n lab -l app=web -w
 
 새 이미지가 망가져 새 Pod가 available이 되지 못한다고 하자. 하한 3 때문에 옛 RS는 3 아래로 줄지 않고, 상한 5 때문에 새 RS도 더 늘지 않는다. 롤아웃은 위 표의 t3, 곧 옛 3개와 새 2개에서 멈추고, 서비스는 옛 Pod 3개로 계속 돈다.
 
-```mermaid
-flowchart TD
-  A["new Pod created"] --> B{"Ready and held for minReadySeconds?"}
-  B -- yes --> C["available: scale down old, scale up new"]
-  C --> D["Progressing time updated"]
-  B -- no --> E{"progressDeadlineSeconds passed with no progress?"}
-  E -- no --> A
-  E -- yes --> F["Progressing=False, ProgressDeadlineExceeded"]
-  F --> G["no auto rollback: person or CD tool must act"]
-```
+<FlowSteps
+  label="롤아웃 진행과 데드라인 판정"
+  steps={[
+    { id: "new", title: "새 Pod 생성" },
+    {
+      title: "Ready이고 minReadySeconds 동안 유지됐는가?",
+      branches: [{ label: "예" }, { label: "아니오", goto: "deadline" }],
+    },
+    { title: "available: 옛 RS 축소, 새 RS 확장" },
+    { title: "Progressing 시간 갱신", end: true },
+    {
+      id: "deadline",
+      title: "진행 없이 progressDeadlineSeconds가 지났는가?",
+      branches: [{ label: "아니오", goto: "new" }, { label: "예" }],
+    },
+    {
+      title: "Progressing=False, ProgressDeadlineExceeded",
+      tone: "danger",
+    },
+    { title: "자동 롤백 없음: 사람이나 CD 도구가 조치해야 함" },
+  ]}
+/>
 
 새 RS가 늘어나거나 새 Pod가 available이 될 때마다 `Progressing` 컨디션의 시각이 갱신된다. `progressDeadlineSeconds`(기본 600초) 동안 진전이 없으면 `Progressing=False`, reason `ProgressDeadlineExceeded`가 된다. 컨트롤러는 상태만 기록하고 되돌리지 않는다. 완료되면 reason이 `NewReplicaSetAvailable`이 된다.
 
@@ -158,18 +203,22 @@ kubectl rollout status deploy/web -n lab --timeout=120s; echo "exit=$?"
 
 `kubectl rollout undo`는 대상 revision의 RS 템플릿을 Deployment 템플릿에 복사한다. 이것도 "템플릿 변경"이므로 같은 롤아웃 규칙이 적용된다. 복사된 템플릿의 해시가 옛 RS와 같으니 컨트롤러는 새 RS를 만들지 않고 그 옛 RS를 새 RS로 골라 늘리고, 현재 RS를 줄인다. 같은 `maxSurge`와 `maxUnavailable` 규칙으로 진행된다.
 
-```mermaid
-sequenceDiagram
-  participant U as User
-  participant D as Deployment controller
-  participant R1 as RS rev1 (v1)
-  participant R2 as RS rev2 (v2)
-  U->>D: rollout undo (copy rev1 template)
-  D->>D: hash equals RS rev1, so reuse it
-  D->>R1: scale up, revision becomes max + 1 = 3
-  D->>R2: scale down
-  R2-->>D: replicas 0, kept as history
-```
+<SequenceTimeline
+  label="rollout undo가 옛 RS를 다시 늘리는 과정"
+  participants={[
+    { id: "U", label: "사용자" },
+    { id: "D", label: "Deployment 컨트롤러" },
+    { id: "R1", label: "RS rev1 (v1)" },
+    { id: "R2", label: "RS rev2 (v2)" },
+  ]}
+  items={[
+    { from: "U", to: "D", text: "rollout undo (rev1 템플릿 복사)" },
+    { from: "D", to: "D", text: "해시가 RS rev1과 같으므로 재사용" },
+    { from: "D", to: "R1", text: "scale up, revision은 max + 1 = 3" },
+    { from: "D", to: "R2", text: "scale down" },
+    { from: "R2", to: "D", text: "replicas 0, 기록으로 남음", reply: true },
+  ]}
+/>
 
 revision 번호는 최댓값에 1을 더한 값으로 옮겨 간다. revision 1과 2가 있을 때 1로 되돌리면 기록은 2와 3이 되고, 옛 번호 1은 사라진다.
 

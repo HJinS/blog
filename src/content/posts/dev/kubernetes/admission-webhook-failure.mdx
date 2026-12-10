@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:13:00.000Z
+modDatetime: 2026-12-10T11:18:00.000Z
 title: 어드미션 웹훅 장애가 클러스터를 멈추는 경로
 featured: false
 draft: false
@@ -12,6 +13,10 @@ tags:
 description: 어드미션 웹훅의 failurePolicy, timeout, 매칭 범위가 어떻게 API 쓰기 전체의 가용성이 되는지, 컨트롤러가 조용히 막히고 웹훅이 자기 복구를 막는 경로를 따라간다.
 order: 9
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 
 ## 개요
 
@@ -25,16 +30,17 @@ order: 9
 
 **ValidatingWebhookConfiguration**과 **MutatingWebhookConfiguration** 오브젝트에 "어떤 요청을, 어떤 서버로, 호출이 실패하면 어떻게"를 적어 두면, apiserver가 조건에 맞는 요청마다 그 서버를 호출한다. apiserver가 웹훅에 보내는 요청 본문은 **AdmissionReview** 오브젝트로, 요청자, 작업 종류, 바뀌기 전후의 오브젝트를 담는다. 문제는 이 호출이 kubectl만이 아니라 컨트롤러, 스케줄러, kubelet의 쓰기까지 모두 지나는 길에 있다는 점이다.
 
-```mermaid
-flowchart LR
-  C[Client write] --> A[authn and authz]
-  A --> M[mutating webhooks]
-  M --> S[schema validation]
-  S --> V[validating webhooks]
-  V --> E[(etcd)]
-  H[Webhook server Pod] -.-> M
-  H -.-> V
-```
+<FlowSteps
+  label="쓰기 요청이 웹훅을 지나는 경로"
+  steps={[
+    { title: "클라이언트의 쓰기 요청" },
+    { title: "인증과 인가" },
+    { title: "mutating 웹훅", inputs: ["웹훅 서버 Pod"] },
+    { title: "스키마 검증" },
+    { title: "validating 웹훅", inputs: ["웹훅 서버 Pod"] },
+    { title: "etcd" },
+  ]}
+/>
 
 어드미션은 쓰기 계열(CREATE, UPDATE, DELETE, CONNECT)에만 적용된다. GET, LIST, WATCH는 웹훅을 지나지 않는다. 그래서 웹훅이 죽어도 조회는 되고, 매칭된 쓰기만 실패한다. 진단이 언제나 가능한 이유다.
 
@@ -83,15 +89,32 @@ time kubectl -n lab create configmap c1 --from-literal=k=v   # 매칭됨
 
 웹훅이 정상 응답으로 `allowed: false`를 보내면 그건 호출 실패가 아니라 정책 거절이고, `failurePolicy`와 무관하게 항상 거절이다. `failurePolicy`가 적용되는 것은 호출 자체가 실패한 경우다. 네트워크 오류, 연결 거부, 타임아웃, non-2xx 응답, 해석 불가 응답이 여기에 든다.
 
-```mermaid
-flowchart TD
-  R[Call result] --> O{Normal response?}
-  O -->|allowed true| P[Pass]
-  O -->|allowed false| D[Reject always]
-  O -->|call failed| F{failurePolicy}
-  F -->|Fail, default| X[Reject with 500, failing closed]
-  F -->|Ignore| Y[Pass, failing open]
-```
+<FlowSteps
+  label="호출 결과에 따른 처리"
+  steps={[
+    { title: "호출 결과" },
+    {
+      title: "정상 응답인가?",
+      branches: [
+        { label: "allowed: true", result: "통과" },
+        { label: "allowed: false", result: "항상 거절", tone: "danger" },
+        { label: "호출 실패" },
+      ],
+    },
+    {
+      title: "failurePolicy",
+      kind: "decision",
+      branches: [
+        {
+          label: "Fail (기본값)",
+          result: "500으로 거절, failing closed",
+          tone: "danger",
+        },
+        { label: "Ignore", result: "통과, failing open" },
+      ],
+    },
+  ]}
+/>
 
 | failurePolicy | 호출 실패 시 | apiserver 로그 | 얻는 것 | 잃는 것 |
 |---|---|---|---|---|
@@ -131,20 +154,37 @@ time kubectl -n lab create configmap c3 --from-literal=k=v   # Ignore: 약 5초 
 
 범위를 Pod까지 넓히고 `Fail`로 되돌린 뒤 Deployment를 scale하면 이상한 일이 생긴다. scale 명령은 `deployments/scale`이 매칭 대상이 아니라서 바로 성공한다. 그러나 Pod를 만드는 쪽은 사용자가 아니라 ReplicaSet 컨트롤러다.
 
-```mermaid
-sequenceDiagram
-  participant U as kubectl
-  participant API as kube-apiserver
-  participant RS as replicaset controller
-  participant W as webhook backend
-  U->>API: scale deployment to 3
-  API-->>U: ok
-  RS->>API: create Pod
-  API->>W: AdmissionReview
-  W--xAPI: no response or refused
-  API-->>RS: 500 failed calling webhook
-  RS->>RS: FailedCreate event, backoff retry
-```
+<SequenceTimeline
+  label="컨트롤러의 Pod 생성이 웹훅에 막히는 과정"
+  participants={[
+    { id: "U", label: "kubectl" },
+    { id: "API", label: "kube-apiserver" },
+    { id: "RS", label: "replicaset 컨트롤러" },
+    { id: "W", label: "웹훅 백엔드" },
+  ]}
+  items={[
+    { from: "U", to: "API", text: "deployment를 3으로 scale" },
+    { from: "API", to: "U", text: "ok", reply: true },
+    { from: "RS", to: "API", text: "Pod 생성" },
+    { from: "API", to: "W", text: "AdmissionReview" },
+    {
+      from: "W",
+      to: "API",
+      text: "응답 없음 또는 연결 거부",
+      reply: true,
+      lost: true,
+      tone: "danger",
+    },
+    {
+      from: "API",
+      to: "RS",
+      text: "500 failed calling webhook",
+      reply: true,
+      tone: "danger",
+    },
+    { from: "RS", to: "RS", text: "FailedCreate 이벤트, 백오프 후 재시도" },
+  ]}
+/>
 
 `kubectl -n lab scale deploy app --replicas=3`을 실행하면 app은 READY 1/3에서 멈추고, 이벤트에는 `Error creating: Internal error occurred: failed calling webhook` 문구가 쌓인다. 사용자는 에러를 받지 않는다. 컨트롤러가 ReplicaSet에 `FailedCreate` 이벤트를 남기고 작업 큐에서 백오프하며 재시도할 뿐이고, Deployment는 READY가 늘지 않은 채 조용히 멈춘다. 거절된 요청은 오브젝트에 흔적을 남기지 않으므로, 원인은 오브젝트가 아니라 이벤트, apiserver 로그, audit에서 찾아야 한다.
 
@@ -158,14 +198,29 @@ audit에는 `system:serviceaccount:kube-system:replicaset-controller`가 Pod 생
 
 웹훅 서버도 Pod이므로, 웹훅 서버가 있는 네임스페이스가 자기 웹훅의 매칭 범위에 들어 있으면 문제가 생긴다.
 
-```mermaid
-stateDiagram-v2
-  [*] --> Healthy
-  Healthy --> BackendDown: webhook Pod dies
-  BackendDown --> CannotRecreate: Pod create is matched, call fails
-  CannotRecreate --> CannotRecreate: retry with backoff
-  CannotRecreate --> Healthy: delete webhook config
-```
+<StateDiagram
+  label="웹훅이 자기 복구를 막는 순환"
+  states={[
+    { id: "Healthy", tone: "accent" },
+    { id: "BackendDown", tone: "danger" },
+    { id: "CannotRecreate", tone: "danger" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "Healthy" },
+    { from: "Healthy", to: "BackendDown", label: "웹훅 Pod가 죽음" },
+    {
+      from: "BackendDown",
+      to: "CannotRecreate",
+      label: "Pod 생성이 매칭되어 호출 실패",
+    },
+    {
+      from: "CannotRecreate",
+      to: "CannotRecreate",
+      label: "백오프하며 재시도",
+    },
+    { from: "CannotRecreate", to: "Healthy", label: "웹훅 설정 삭제" },
+  ]}
+/>
 
 웹훅 Pod가 죽는 순간, 새 Pod를 만드는 쓰기가 그 웹훅에 매칭되어 거절된다. 웹훅이 살아나려면 웹훅이 살아 있어야 하는 순환이다. 자원 할당 그래프의 순환 대기와 같은 구조이고, [데드락과 우선순위 역전](/posts/cs/os/deadlock-priority-inversion/)에서 보는 순환 대기 조건이 여기서는 의존성 순환으로 나타난다.
 
@@ -181,16 +236,21 @@ kubectl delete validatingwebhookconfiguration lab-guard   # 웹훅이 죽어 있
 
 Jetstack은 2019년에 GKE 지역 클러스터에서 겪은 사고를 공개했다. 공유 개발 클러스터에 OPA를 validating 웹훅으로 걸어 두었는데, 웹훅 백엔드가 응답하지 않는 상태에서 마스터 업그레이드가 진행됐다.
 
-```mermaid
-flowchart TD
-  A[Webhook backend not responding] --> B[Master upgrade starts]
-  B --> C[Second apiserver needs a ConfigMap update in its start hook]
-  C --> D[Write blocked by webhook and times out]
-  D --> E[Health check fails, apiserver crash loop]
-  E --> F[Upgrade halts, node health reports stall]
-  F --> G[Node auto-repair loop]
-  A -.-> H[Delete webhook config to recover]
-```
+<FlowSteps
+  label="마스터 업그레이드가 멈춘 경로"
+  steps={[
+    {
+      title: "웹훅 백엔드가 응답하지 않음",
+      outputs: ["웹훅 설정을 지워 복구"],
+    },
+    { title: "마스터 업그레이드 시작" },
+    { title: "두 번째 apiserver가 기동 훅에서 ConfigMap을 갱신해야 함" },
+    { title: "그 쓰기가 웹훅에 막혀 타임아웃" },
+    { title: "헬스 체크 실패, apiserver crash loop" },
+    { title: "업그레이드가 멈추고 노드 상태 보고가 정체됨" },
+    { title: "노드 자동 복구 반복", tone: "danger" },
+  ]}
+/>
 
 업그레이드된 두 번째 apiserver의 기동 훅(PostStartHook `ca-registration`)이 kube-system의 ConfigMap `extension-apiserver-authentication`을 갱신해야 했는데 그 쓰기가 웹훅에 막혔고, 헬스 체크를 통과하지 못해 재시작을 반복했다. 간헐적인 API 타임아웃으로 kubelet의 노드 상태 보고도 흔들려 노드 자동 복구가 노드를 계속 다시 만들었다.
 
