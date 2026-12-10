@@ -122,21 +122,34 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 
 ---
 
-## 7. 도표: mermaid와 정적 다이어그램 컴포넌트
+## 7. 도표: 정적 다이어그램 컴포넌트와 mermaid
 
-**mermaid 코드 블록**은 그대로 쓰면 됩니다. `src/utils/remarkMermaid.ts`가 블록을 자리표시자로 바꾸고, `src/scripts/mermaid.ts`가 도표가 있는 글에서만 mermaid(npm 패키지)를 불러와 그립니다. 색은 `src/utils/mermaidTheme.ts`가 사이트 색 토큰에서 만들고, 라이트·다크 전환 때 다시 그립니다. 카드 테두리와 가로 스크롤은 `src/styles/diagrams.css`에 있습니다.
+**새 도표는 `src/components/diagrams/`의 정적 Astro 컴포넌트로 그립니다.** (2026-12부터 원칙. mermaid는 컴포넌트로 옮기면 오히려 나빠지는 도표에만 남깁니다.) 클라이언트 JS가 없고, 데이터만 넘기면 됩니다. 데이터는 컴포넌트 옆의 순수 모델(`*Model.ts`)이 검증하므로 잘못된 id나 빈 목록은 빌드 때 오류가 납니다. 색은 사이트 토큰을 따라 라이트·다크가 바뀌고, 375px 화면에서도 페이지가 가로로 넘치지 않습니다(참여자가 많은 시퀀스만 카드 안에서 가로 스크롤). 라벨은 글의 문체대로 한국어로 쓰고, API 이름·상태 이름·명령어 같은 식별자는 원문 그대로 둡니다.
 
-- 라벨은 글의 언어(한국어)로 씁니다. 긴 라벨은 약 150px에서 줄바꿈되며, 줄을 직접 나누려면 `<br/>`을 씁니다.
-- 판단(마름모) 노드는 강조색으로 칠해지므로 실제 분기에만 씁니다.
+어떤 컴포넌트를 쓸지는 도표가 무엇을 보여 주는지로 고릅니다.
 
-**mermaid로 보기 좋게 안 나오는 도표**는 `src/components/diagrams/`의 Astro 컴포넌트(클라이언트 JS 없음)를 씁니다. 데이터만 넘기면 되고, 잘못된 id는 빌드 때 오류가 납니다.
+| 보여 줄 것 | 컴포넌트 | mermaid로 치면 |
+| --- | --- | --- |
+| 순서대로 진행하는 단계, 판단과 분기, 갈래가 나뉘었다 합쳐지는 흐름 | `FlowSteps` | `flowchart` |
+| 참여자 사이에 시간 순서로 오가는 메시지 | `SequenceTimeline` | `sequenceDiagram` |
+| 상태와 상태 사이의 전이 | `StateDiagram` | `stateDiagram-v2` |
+| 구성 요소와 그 묶음(클러스터, 노드, 계층)과 그 사이의 연결 | `BlockDiagram` | `graph` + `subgraph` |
 
-- `FlowSteps.astro`: 위에서 아래로 가는 단계와 판단. 판단에서 이어지는 가지 하나는 아래 연결선에, 나머지는 오른쪽(좁은 화면은 아래)에 결과(`result`)나 다른 단계로 이동(`goto`, 대상 단계의 `id`)으로 표시합니다. `tone`: `default`, `accent`, `danger`, `muted`. 사용 예: `serviceaccount-projected-token.mdx` 4절
-- `SequenceTimeline.astro`: 참여자(열)와 시간 순서 메시지(행). 메시지는 `{ from, to, text, reply?, tone? }`(`from`과 `to`가 같으면 자기 호출), 메모는 `{ note, over }`(`over`는 참여자 1명 또는 `[시작, 끝]`)입니다. 메시지에 번호가 붙고, 열이 좁아지면 카드 안에서 가로로 스크롤됩니다. 사용 예: `two-phase-commit.mdx` 2절
+- `FlowSteps.astro`: 위에서 아래로 가는 단계(번호가 붙음)와 판단.
+  - `branches`가 2개 이상이면 판단(마름모)이 됩니다. 이어지는 가지 하나는 아래 연결선에, 나머지는 오른쪽(좁은 화면은 아래)에 결과(`result`)나 다른 단계로 이동(`goto`, 대상 단계의 `id`)으로 표시합니다. 가지가 하나뿐이면 판단이 아니라 연결선 라벨(이어지는 가지)이나 되돌아가는 화살표(`goto`)입니다. 판단 모양을 직접 정하려면 `kind: "decision"`을 줍니다.
+  - `inputs`: 옆에서 들어오는 입력(키, 메시지 같은 것)을 칩으로 보여 줍니다.
+  - `{ split: [갈래, ...] }`: 갈래 2개 이상을 나란히(좁은 화면은 나무 모양으로) 놓습니다. 갈래는 `{ label?, tone?, steps: [{ title, detail?, tone?, via? }] }`이고, `via`는 그 단계로 들어가는 선의 라벨입니다. 갈래 단계에는 번호가 없습니다. split 다음에 단계가 있으면 갈래가 그 단계로 합쳐지고, 없으면 각자 끝납니다. 첫 항목이 split이면 들어오는 선 없이 시작합니다(독립된 두 흐름 비교). split 두 개를 연달아 둘 수는 없습니다.
+  - `tone`: `default`, `accent`, `danger`, `muted`. 사용 예: `serviceaccount-projected-token.mdx` 4절, `fork-copy-on-write.mdx`(갈래 합류), `failure-detectors.mdx` 1절(갈래 4개), `hash-mac-hmac.mdx`(입력)
+- `SequenceTimeline.astro`: 참여자(열)와 시간 순서 메시지(행). 메시지는 `{ from, to, text, reply?, tone? }`(`from`과 `to`가 같으면 자기 호출, 마지막 열이면 왼쪽으로 돎), 메모는 `{ note, over, tone? }`(`over`는 참여자 1명 또는 `[시작, 끝]`, 기본 `accent`)입니다. `{ frame: "alt" | "opt" | "loop" | "par", sections: [{ label, items }] }`는 mermaid의 `alt`/`else` 같은 구간 상자이고 안에는 메시지와 메모만 넣습니다(중첩 불가). 메시지 번호는 구간을 지나도 이어집니다. 열이 좁아지면 카드 안에서 가로로 스크롤됩니다. 사용 예: `two-phase-commit.mdx` 2절, `symmetric-cipher-modes-aead.mdx`(alt), `kafka-architecture-fundamentals.mdx`(alt 3갈래)
+- `StateDiagram.astro`: 상태마다 카드 하나에 그 상태에서 나가는 전이(대상 상태와 조건)를 나열합니다. `states: [{ id, label?, detail?, tone? }]`, `transitions: [{ from, to, label? }]`이고, `"[*]"`는 `from`이면 시작, `to`면 종료입니다(mermaid와 같음). 사용 예: `raft-consensus.mdx`, `nat-conntrack.mdx`(시작 상태 2개)
+- `BlockDiagram.astro`: 위에서 아래로 쌓는 구조도. `items`에 넣는 항목은 네 가지입니다. 상자 `{ title, tag?, detail?, lines?, tone? }`, 묶음 `{ group, detail?, tone?, items }`(안에 다시 항목을 넣음), 가로 줄 `{ row: [상자나 묶음, ...] }`(좁은 화면에서 줄바꿈), 화살표 `{ link, detail?, dashed?, direction? }`(`down` 기본, `up`, `both`)입니다. 화살표는 바로 위와 바로 아래 항목을 잇기 때문에 두 항목 사이에만 둘 수 있습니다. 같은 줄 안의 상자끼리 잇는 선은 없으니, 필요하면 `detail`에 적습니다. 사용 예: `kafka-architecture-fundamentals.mdx` 3절
+- 공통 props: `label`(캡션이 없을 때 스크린 리더용 이름), `caption`(도표 아래 짧은 설명).
 
 ```mdx
 import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
+import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
 
 <FlowSteps
   label="probe 판정"
@@ -149,7 +162,14 @@ import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
         { label: "아니오", goto: "run" },
       ],
     },
-    { title: "실패 확정", tone: "danger" },
+    { title: "재시작할까?", kind: "decision" },
+    {
+      split: [
+        { label: "liveness", steps: [{ title: "컨테이너 재시작" }] },
+        { label: "readiness", steps: [{ title: "엔드포인트에서 제외" }] },
+      ],
+    },
+    { title: "다음 probe", tone: "muted" },
   ]}
 />
 
@@ -161,11 +181,40 @@ import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
   ]}
   items={[
     { from: "C", to: "S", text: "요청" },
-    { note: "처리", over: "S" },
-    { from: "S", to: "C", text: "응답", reply: true },
+    {
+      frame: "alt",
+      sections: [
+        { label: "캐시 적중", items: [{ from: "S", to: "C", text: "200", reply: true }] },
+        { label: "캐시 없음", items: [{ note: "DB 조회", over: "S" }] },
+      ],
+    },
+  ]}
+/>
+
+<StateDiagram
+  label="Pod 단계"
+  states={[{ id: "Pending" }, { id: "Running", tone: "accent" }]}
+  transitions={[
+    { from: "[*]", to: "Pending" },
+    { from: "Pending", to: "Running", label: "컨테이너 시작" },
+    { from: "Running", to: "[*]", label: "종료" },
+  ]}
+/>
+
+<BlockDiagram
+  label="구성"
+  items={[
+    { title: "클라이언트" },
+    { link: "HTTPS" },
+    {
+      group: "클러스터",
+      items: [{ row: [{ title: "노드 1" }, { title: "노드 2" }] }],
+    },
   ]}
 />
 ```
+
+**mermaid 코드 블록**도 계속 동작합니다. `src/utils/remarkMermaid.ts`가 블록을 자리표시자로 바꾸고, `src/scripts/mermaid.ts`가 도표가 있는 글에서만 mermaid(npm 패키지)를 불러와 그립니다. 색은 `src/utils/mermaidTheme.ts`가 사이트 색 토큰에서 만들고, 라이트·다크 전환 때 다시 그립니다. 카드 테두리와 가로 스크롤은 `src/styles/diagrams.css`에 있습니다. 긴 라벨은 약 150px에서 줄바꿈되며, 줄을 직접 나누려면 `<br/>`을 씁니다. 판단(마름모) 노드는 강조색으로 칠해지므로 실제 분기에만 씁니다.
 
 ---
 
