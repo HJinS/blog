@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:25:00.000Z
-modDatetime: 2026-12-10T10:32:00.000Z
+modDatetime: 2026-12-10T13:08:00.000Z
 title: "노드 하트비트(Lease)와 NotReady 판정"
 featured: false
 draft: false
@@ -14,6 +14,9 @@ description: kubelet이 Lease를 기본 10초(유효 기간 40초의 1/4)마다 
 order: 19
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 import NodeHeartbeatTimeline from "@/components/interactive/timeline/node-heartbeat/NodeHeartbeatTimeline";
 
 ## 개요
@@ -121,15 +124,22 @@ node lifecycle 컨트롤러는 `--node-monitor-period`(기본 5초)마다 모든
 
 `kubectl get nodes`의 STATUS 열은 두 경우 모두 `NotReady`로 보여 준다. 제목의 NotReady는 이 표시를 가리키고, 둘을 구분하려면 Ready condition의 status 값(False 또는 Unknown)을 봐야 한다.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Ready: kubelet renews Lease
-    Ready --> Unknown: no update for 50s
-    Ready --> NotReady: kubelet reports Ready False
-    Unknown --> Ready: kubelet comes back
-    NotReady --> Ready: problem fixed
-    Unknown --> Unknown: taint, Pod Ready False
-```
+<StateDiagram
+  label="Ready condition의 상태 변화"
+  states={[
+    { id: "Ready", tone: "accent" },
+    { id: "Unknown", tone: "danger" },
+    { id: "NotReady", tone: "danger" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "Ready", label: "kubelet이 Lease 갱신" },
+    { from: "Ready", to: "Unknown", label: "50초 동안 갱신 없음" },
+    { from: "Ready", to: "NotReady", label: "kubelet이 Ready False 보고" },
+    { from: "Unknown", to: "Ready", label: "kubelet 복귀" },
+    { from: "NotReady", to: "Ready", label: "문제 해결" },
+    { from: "Unknown", to: "Unknown", label: "taint, Pod Ready False" },
+  ]}
+/>
 
 판정을 이 값 하나로 하는 이유는 노드와 컨트롤러가 서로를 직접 부르지 않기 때문이다. kubelet은 컨트롤러를 호출하지 않고, 컨트롤러도 노드에 ping을 보내지 않는다. 둘 사이의 계약은 API 서버에 저장된 Lease 필드 하나다.
 
@@ -147,21 +157,25 @@ Unknown 판정 직후 컨트롤러가 하는 일은 세 가지다.
 2. 그 노드에 있는 Pod들의 Ready 조건을 False로 바꾼다.
 3. 이를 본 endpointslice 컨트롤러가 그 Pod를 Ready 엔드포인트에서 빼고, kube-proxy가 규칙을 갱신한다.
 
-```mermaid
-sequenceDiagram
-    participant K as kubelet
-    participant A as kube-apiserver
-    participant N as node lifecycle controller
-    participant E as endpointslice controller
-    K->>A: update Lease renewTime (every 10s)
-    Note over K,A: kubelet stops here
-    N->>A: watch Node and Lease
-    N->>A: Ready = Unknown after 50s
-    N->>A: add taint unreachable NoExecute
-    N->>A: set Pod Ready = False
-    A-->>E: watch event
-    E->>A: remove Pod from ready endpoints
-```
+<SequenceTimeline
+  label="Lease 갱신이 멈춘 뒤 엔드포인트에서 빠지기까지"
+  participants={[
+    { id: "K", label: "kubelet" },
+    { id: "A", label: "kube-apiserver" },
+    { id: "N", label: "node lifecycle 컨트롤러" },
+    { id: "E", label: "endpointslice 컨트롤러" },
+  ]}
+  items={[
+    { from: "K", to: "A", text: "Lease renewTime 갱신 (10초마다)" },
+    { note: "kubelet이 여기서 멈춤", over: ["K", "A"], tone: "danger" },
+    { from: "N", to: "A", text: "Node와 Lease watch" },
+    { from: "N", to: "A", text: "50초 뒤 Ready = Unknown" },
+    { from: "N", to: "A", text: "unreachable NoExecute taint 추가" },
+    { from: "N", to: "A", text: "Pod Ready = False 설정" },
+    { from: "A", to: "E", text: "watch 이벤트", reply: true },
+    { from: "E", to: "A", text: "Ready 엔드포인트에서 Pod 제거" },
+  ]}
+/>
 
 여기까지가 약 50초다. 이 50초 동안 들어온 요청은 죽었거나 끊긴 Pod로 갈 수 있다. grace period를 줄이면 이 손실 시간은 줄지만, 일시적인 네트워크 순단이나 apiserver 지연에도 노드가 Unknown이 되는 오탐이 늘어난다. 반대로 늘리면 오탐은 줄고 트래픽 손실 시간이 길어진다.
 
@@ -243,14 +257,27 @@ docker exec lab-worker systemctl start kubelet
 
 모든 노드가 한꺼번에 Unknown이 되면 노드가 아니라 컨트롤 플레인 쪽 네트워크가 끊겼을 가능성이 더 높다. 이때 전부 축출하면 멀쩡한 워크로드를 스스로 지우게 된다. 그래서 컨트롤러는 존(zone)마다 비정상 노드 비율에 따라 축출 속도를 조절한다.
 
-```mermaid
-flowchart TD
-    A[Zone unhealthy ratio] --> B{ratio at least 0.55}
-    B -- no --> C[Normal: 0.1 node per second]
-    B -- yes --> D{cluster size 50 or less}
-    D -- yes --> E[Eviction stopped]
-    D -- no --> F[Reduced: 0.01 node per second]
-```
+<FlowSteps
+  label="존의 비정상 비율에 따른 축출 속도"
+  steps={[
+    { title: "존의 비정상 비율" },
+    {
+      title: "비율이 0.55 이상인가?",
+      branches: [
+        { label: "예" },
+        { label: "아니오", result: "Normal: 초당 노드 0.1개" },
+      ],
+    },
+    {
+      title: "클러스터 크기가 50 이하인가?",
+      branches: [
+        { label: "예" },
+        { label: "아니오", result: "Reduced: 초당 노드 0.01개" },
+      ],
+    },
+    { title: "축출 중단", tone: "danger" },
+  ]}
+/>
 
 기본값은 각각 `--node-eviction-rate` 0.1(10초에 노드 1개), `--unhealthy-zone-threshold` 0.55, `--secondary-node-eviction-rate` 0.01, `--large-cluster-size-threshold` 50이다. 존이 비정상으로 취급되려면 NotReady 노드가 최소 3개는 있어야 하고, 50이라는 크기 기준은 여러 존에 걸친 클러스터라면 존별 노드 수에 적용된다. 존이 하나뿐이면 클러스터 전체가 한 존이다. 공식 문서는 모든 존이 완전히 비정상이면 컨트롤러가 컨트롤 플레인 연결 문제로 보고 축출을 모두 멈춘다고 설명한다.
 

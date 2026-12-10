@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:14:00.000Z
+modDatetime: 2026-12-10T13:10:00.000Z
 title: "Pod 라이프사이클: phase, condition, 재시작 백오프"
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: Pod의 phase가 요약에 불과한 이유와 condition, 컨테이너 상태, restartPolicy, CrashLoopBackOff 재시작 백오프(10초에서 300초, 10분 리셋)를 차례로 따라간다.
 order: 10
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 
 ## 개요
 
@@ -29,16 +33,33 @@ order: 10
 
 Pod의 `status.phase`는 Pod가 생애 주기의 어디쯤 있는지 알려 주는 한 단어짜리 요약(phase)이다. 공식 문서는 phase가 컨테이너 상태를 빠짐없이 모은 값도, 완전한 상태 기계도 아니라고 못 박는다. 값은 다섯 개뿐이고, 문서에 적힌 것 말고는 아무것도 가정하지 말라고 한다.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Pending: accepted by API server
-    Pending --> Running: bound to node, all containers created
-    Running --> Succeeded: all containers exit 0, no restart
-    Running --> Failed: all terminated, at least one failed
-    Running --> Unknown: node unreachable
-    Succeeded --> [*]
-    Failed --> [*]
-```
+<StateDiagram
+  label="Pod phase의 전이"
+  states={[
+    { id: "Pending" },
+    { id: "Running", tone: "accent" },
+    { id: "Succeeded" },
+    { id: "Failed", tone: "danger" },
+    { id: "Unknown", tone: "muted" },
+  ]}
+  transitions={[
+    { from: "[*]", to: "Pending", label: "API 서버가 수락" },
+    {
+      from: "Pending",
+      to: "Running",
+      label: "노드에 바인딩, 모든 컨테이너 생성",
+    },
+    {
+      from: "Running",
+      to: "Succeeded",
+      label: "모든 컨테이너 exit 0, 재시작 없음",
+    },
+    { from: "Running", to: "Failed", label: "모두 종료, 하나 이상 실패" },
+    { from: "Running", to: "Unknown", label: "노드에 닿을 수 없음" },
+    { from: "Succeeded", to: "[*]" },
+    { from: "Failed", to: "[*]" },
+  ]}
+/>
 
 | phase | 뜻(v1.37 문서 기준) |
 |---|---|
@@ -56,13 +77,19 @@ STATUS 열은 phase가 아니다. kubectl이 phase, 컨테이너의 reason, 삭�
 
 phase가 한 단어 요약이라면 condition은 "이 단계를 통과했는가"를 하나씩 적은 체크리스트다. `status.conditions` 배열의 각 항목은 `type`, `status`(True, False, Unknown), `lastTransitionTime`, `reason`, `message`를 가진다. kubelet이 관리하는 기본 condition은 다음 다섯 개다.
 
-```mermaid
-flowchart LR
-    A["PodScheduled - node assigned"] --> B["PodReadyToStartContainers - sandbox, network, volumes"]
-    B --> C["Initialized - init containers done"]
-    C --> D["ContainersReady - all containers ready"]
-    D --> E["Ready - plus readinessGates"]
-```
+<FlowSteps
+  label="Pod condition이 차례로 채워지는 순서"
+  steps={[
+    { title: "PodScheduled", detail: "노드 배정" },
+    {
+      title: "PodReadyToStartContainers",
+      detail: "sandbox, 네트워크, 볼륨",
+    },
+    { title: "Initialized", detail: "init 컨테이너 완료" },
+    { title: "ContainersReady", detail: "모든 컨테이너 ready" },
+    { title: "Ready", detail: "여기에 readinessGates까지", tone: "accent" },
+  ]}
+/>
 
 - `PodScheduled`: 스케줄러가 노드를 정했다.
 - `PodReadyToStartContainers`: sandbox 생성, 네트워크 구성, 볼륨 마운트, 요청한 동적 리소스 할당이 끝났다. 이미지 풀과 컨테이너 생성은 이 다음에 일어난다. 이 condition은 v1.37에서 stable이 되었다.

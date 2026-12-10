@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:16:00.000Z
-modDatetime: 2026-12-10T10:32:00.000Z
+modDatetime: 2026-12-10T13:10:00.000Z
 title: probe, startup과 liveness와 readiness가 각각 막는 것
 featured: false
 draft: false
@@ -14,6 +14,8 @@ description: startup, liveness, readiness probe가 kubelet에서 어떤 순서�
 order: 11
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 import ProbeTimeline from "@/components/interactive/timeline/probes/ProbeTimeline";
 
 ## 개요
@@ -42,17 +44,28 @@ probe는 세 종류이고, 이름이 비슷해도 실패했을 때의 결과가 
 
 probe 하나의 실패가 곧바로 결과를 뒤집지는 않는다. kubelet 안에서 probe를 관리하는 부분인 prober manager가 (Pod, 컨테이너, probe 종류)마다 워커를 하나씩 두고 `periodSeconds`마다 probe를 실행한다. 연속 실패가 `failureThreshold`에 닿으면 실패로 확정하고, 연속 성공이 `successThreshold`에 닿으면 성공으로 확정한다.
 
-```mermaid
-flowchart TD
-    A[probe 실행] --> B{결과}
-    B -->|성공| C[연속 실패 0으로 초기화]
-    B -->|실패| D[연속 실패 +1]
-    D --> E{failureThreshold 도달}
-    E -->|아니오| A
-    E -->|예| F[실패 확정]
-    C --> A
-    F --> G[종류별 조치]
-```
+<FlowSteps
+  label="kubelet이 연속 실패 횟수로 probe를 판정하는 흐름"
+  steps={[
+    { id: "run", title: "probe 실행" },
+    {
+      title: "결과는?",
+      branches: [{ label: "실패" }, { label: "성공", goto: "reset" }],
+    },
+    { title: "연속 실패 +1" },
+    {
+      title: "failureThreshold에 도달했는가?",
+      branches: [{ label: "예" }, { label: "아니오", goto: "run" }],
+    },
+    { title: "실패 확정", tone: "danger" },
+    { title: "종류별 조치", end: true },
+    {
+      id: "reset",
+      title: "연속 실패 0으로 초기화",
+      branches: [{ goto: "run" }],
+    },
+  ]}
+/>
 
 기본값은 다음과 같다.
 
@@ -148,18 +161,26 @@ startup probe 없이 같은 앱을 짧은 liveness로 돌리면 이 루프를 �
 
 readiness probe(레디니스 프로브)는 컨테이너 수명 내내 계속 돈다. 실패하면 컨테이너는 계속 실행되고 해당 컨테이너가 not ready가 되어 Pod의 Ready condition이 false가 된다. 그 뒤 흐름은 다음과 같다.
 
-```mermaid
-sequenceDiagram
-    participant K as kubelet
-    participant A as kube-apiserver
-    participant E as EndpointSlice 컨트롤러
-    participant P as kube-proxy와 CNI
-    K->>A: Pod status, Ready=false
-    A-->>E: Pod 변경 감지
-    E->>A: EndpointSlice의 해당 주소를 ready=false로 갱신
-    A-->>P: EndpointSlice 변경 감지
-    P->>P: 새 연결 대상에서 제외
-```
+<SequenceTimeline
+  label="readiness 실패가 엔드포인트에 반영되는 순서"
+  participants={[
+    { id: "K", label: "kubelet" },
+    { id: "A", label: "kube-apiserver" },
+    { id: "E", label: "EndpointSlice 컨트롤러" },
+    { id: "P", label: "kube-proxy와 CNI" },
+  ]}
+  items={[
+    { from: "K", to: "A", text: "Pod status, Ready=false" },
+    { from: "A", to: "E", text: "Pod 변경 감지", reply: true },
+    {
+      from: "E",
+      to: "A",
+      text: "EndpointSlice의 해당 주소를 ready=false로 갱신",
+    },
+    { from: "A", to: "P", text: "EndpointSlice 변경 감지", reply: true },
+    { from: "P", to: "P", text: "새 연결 대상에서 제외" },
+  ]}
+/>
 
 Pod의 Ready는 모든 컨테이너가 ready(ContainersReady)이고 모든 readinessGates가 충족될 때 true가 된다. 롤링 업데이트는 새 Pod가 Ready(그리고 `minReadySeconds`)가 되어야 다음 단계로 가므로, readiness는 배포의 속도 조절 장치이기도 하다. 이 부분은 [Deployment 롤링 업데이트](/posts/dev/kubernetes/deployment-rolling-update/)에서 이어서 본다.
 

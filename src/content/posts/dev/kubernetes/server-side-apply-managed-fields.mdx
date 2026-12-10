@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:12:00.000Z
+modDatetime: 2026-12-10T13:11:00.000Z
 title: "Server-Side Apply와 managedFields: 필드 소유권과 충돌"
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: kube-apiserver가 managedFields로 필드마다 관리자를 기록하고 충돌을 판정하는 Server-Side Apply의 병합, 충돌, 소유권 이전과 제거 규칙을 따라간다.
 order: 8
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -42,21 +46,33 @@ SSA의 핵심 아이디어는 한 문장이다. 클라이언트는 "내가 원�
 
 SSA 요청은 PATCH의 한 종류이고, Content-Type이 `application/apply-patch+yaml`이다. `fieldManager` 쿼리 파라미터가 필수여서 요청자가 자기 이름을 밝힌다. kubectl은 기본값으로 `kubectl`을 쓴다.
 
-```mermaid
-sequenceDiagram
-    participant K as kubectl
-    participant A as kube-apiserver
-    participant E as etcd
-    participant C as controller
-    K->>A: PATCH apply-patch+yaml, fieldManager=kubectl
-    A->>A: merge, conflict check (Apply only)
-    A->>A: update managedFields
-    A->>E: write object with managedFields
-    E-->>A: stored
-    A-->>K: 200 OK or 201 Created
-    C->>A: Update (PUT or PATCH, no conflict check)
-    A->>E: write, ownership moves to controller
-```
+<SequenceTimeline
+  label="SSA 요청과 컨트롤러의 Update가 처리되는 순서"
+  participants={[
+    { id: "K", label: "kubectl" },
+    { id: "A", label: "kube-apiserver" },
+    { id: "E", label: "etcd" },
+    { id: "C", label: "컨트롤러" },
+  ]}
+  items={[
+    {
+      from: "K",
+      to: "A",
+      text: "PATCH apply-patch+yaml, fieldManager=kubectl",
+    },
+    { from: "A", to: "A", text: "병합, 충돌 검사 (Apply만)" },
+    { from: "A", to: "A", text: "managedFields 갱신" },
+    { from: "A", to: "E", text: "managedFields와 함께 오브젝트 쓰기" },
+    { from: "E", to: "A", text: "저장됨", reply: true },
+    { from: "A", to: "K", text: "200 OK 또는 201 Created", reply: true },
+    {
+      from: "C",
+      to: "A",
+      text: "Update (PUT이나 PATCH, 충돌 검사 없음)",
+    },
+    { from: "A", to: "E", text: "쓰기, 소유권이 컨트롤러로 이동" },
+  ]}
+/>
 
 kubectl이 현재 오브젝트를 GET으로 읽어 와 계산하는 단계가 없다는 점이 CSA와 다르다. kind 클러스터에서 요청이 정말 그렇게 나가는지 `-v=8`로 볼 수 있다. 클러스터 준비는 [쿠버네티스 전체 지도](/posts/dev/kubernetes/kubernetes-architecture-overview/)를 따른다.
 
@@ -93,15 +109,32 @@ kubectl은 기본으로 managedFields를 숨기므로 `--show-managed-fields`가
 
 충돌은 **Apply에만** 걸린다. 서버는 병합한 결과에서 의도에 포함된 필드 중 값이 실제로 바뀌는 것을 골라, 그 필드를 다른 관리자도 소유하는지 본다.
 
-```mermaid
-flowchart TD
-    A[apply 의도 도착] --> B[현재 오브젝트와 병합]
-    B --> C{값이 바뀌는 필드를 다른 관리자도 소유하나}
-    C -- 아니오 --> D[소유권 기록 후 저장]
-    C -- 예 --> E{force 인가}
-    E -- 아니오 --> F[409 Conflict, 요청 전체 거절]
-    E -- 예 --> G[남의 소유 제거 후 저장]
-```
+<FlowSteps
+  label="Apply 요청의 충돌 판정"
+  steps={[
+    { title: "apply 의도 도착" },
+    { title: "현재 오브젝트와 병합" },
+    {
+      title: "값이 바뀌는 필드를 다른 관리자도 소유하나?",
+      branches: [
+        { label: "예" },
+        { label: "아니오", result: "소유권 기록 후 저장", tone: "accent" },
+      ],
+    },
+    {
+      title: "force인가?",
+      branches: [
+        { label: "예" },
+        {
+          label: "아니오",
+          result: "409 Conflict, 요청 전체 거절",
+          tone: "danger",
+        },
+      ],
+    },
+    { title: "남의 소유 제거 후 저장" },
+  ]}
+/>
 
 두 번째 applier를 흉내 내 보면 규칙이 보인다. `replicas: 4`를 `ci-bot` 이름으로 apply하면 `conflict with "kubectl": .spec.replicas`로 거절되고 오브젝트에는 아무 흔적이 남지 않는다. 충돌은 저장 이전에 판정되기 때문이다.
 

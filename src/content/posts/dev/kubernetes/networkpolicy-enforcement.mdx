@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:34:00.000Z
+modDatetime: 2026-12-10T13:08:00.000Z
 title: "NetworkPolicy: API 서버는 저장만, 차단은 CNI 에이전트가"
 featured: false
 draft: false
@@ -12,6 +13,8 @@ tags:
 description: NetworkPolicy가 저장되는 곳과 집행되는 곳이 다른 이유를 따라가며, 라벨이 노드의 패킷 규칙으로 바뀌는 과정과 AND/OR, DNS 차단 같은 함정을 정리한다.
 order: 26
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 
 ## 개요
 
@@ -56,12 +59,15 @@ spec:
 
 ## 2. 저장과 집행은 다른 곳에서 일어난다
 
-```mermaid
-flowchart LR
-  A[A save: kube-apiserver and etcd] --> B[B translate: node agent turns labels into IPs]
-  B --> C[C judge first packet: allow or silent drop]
-  C --> D[D remember: conntrack ESTABLISHED]
-```
+<FlowSteps
+  label="NetworkPolicy가 저장되고 집행되는 네 단계"
+  steps={[
+    { title: "A 저장", detail: "kube-apiserver와 etcd" },
+    { title: "B 변환", detail: "노드 에이전트가 라벨을 IP로 바꿈" },
+    { title: "C 첫 패킷 판정", detail: "허용 또는 조용한 drop" },
+    { title: "D 기억", detail: "conntrack ESTABLISHED" },
+  ]}
+/>
 
 A는 컨트롤 플레인, B부터 D는 모두 노드 안에서 일어난다. 패킷은 API 서버를 지나지 않는다. 판정은 패킷이 실제로 지나는 노드의 커널에서 해야 하고, 데이터플레인 기술(iptables, nftables, eBPF)은 CNI마다 다르다. 그래서 쿠버네티스는 의도(라벨 기반 정책)만 API로 표준화하고 집행은 CNI 구현체에 맡긴다.
 
@@ -159,12 +165,41 @@ docker exec lab-worker conntrack -L -p tcp -d "$API_IP" --dport 80
 
 잘못된 버전은 "lab-other의 모든 Pod, 또는 내 네임스페이스의 `role=client` Pod"가 된다. 원문 실습에서도 라벨 없는 `outsider` Pod까지 열렸다. 올바른 버전에서는 `partner`만 통과하고 `outsider`는 막힌다. 공식 문서의 예시도 `ipBlock`, `namespaceSelector`, `podSelector`를 별도 항목(OR)으로 나열한다. 에이전트는 이 차이를 그대로 IP 집합의 차이로 만들기 때문에, 대시 하나가 허용 범위를 넓힌다.
 
-```mermaid
-flowchart TD
-  F[from list] --> Q{namespaceSelector and podSelector in the same item}
-  Q -->|same item| AND[AND: pods with that label in that namespace]
-  Q -->|separate items| OR[OR: every pod in that namespace or that label in my namespace]
-```
+<FlowSteps
+  label="from 목록에서 selector를 같은 항목에 두는지에 따른 차이"
+  steps={[
+    { title: "from 목록" },
+    {
+      title: "namespaceSelector와 podSelector가 같은 항목에 있는가?",
+      kind: "decision",
+    },
+    {
+      split: [
+        {
+          label: "같은 항목",
+          steps: [
+            {
+              title: "AND",
+              detail: "그 네임스페이스에서 그 라벨을 가진 Pod",
+              tone: "accent",
+            },
+          ],
+        },
+        {
+          label: "별도 항목",
+          steps: [
+            {
+              title: "OR",
+              detail:
+                "그 네임스페이스의 모든 Pod, 또는 내 네임스페이스에서 그 라벨을 가진 Pod",
+              tone: "danger",
+            },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 ## 7. 흔한 함정: egress default-deny가 DNS를 죽인다
 
@@ -172,15 +207,31 @@ flowchart TD
 
 증상으로 층을 가를 수 있다. 이름으로 접속하면 `bad address`(이름 해석 실패), ClusterIP로 직접 접속하면 타임아웃이다. "네트워크 장애"처럼 보이지만 원인은 정책 한 줄이다. 진단은 아래 순서로 한다.
 
-```mermaid
-flowchart TD
-  S[name lookup fails in a Pod] --> A{CoreDNS Pods running}
-  A -->|no| R[fix CoreDNS first]
-  A -->|yes| B{other Pods resolve fine}
-  B -->|yes| C[an egress policy selects this Pod]
-  B -->|no| D[check cluster wide DNS or ingress policy on CoreDNS]
-  C --> E[allow 53 UDP and TCP to kube-dns]
-```
+<FlowSteps
+  label="Pod에서 이름 조회가 실패할 때의 진단 순서"
+  steps={[
+    { title: "Pod에서 이름 조회 실패" },
+    {
+      title: "CoreDNS Pod가 실행 중인가?",
+      branches: [
+        { label: "예" },
+        { label: "아니오", result: "CoreDNS부터 고침", tone: "danger" },
+      ],
+    },
+    {
+      title: "다른 Pod는 이름 해석이 되는가?",
+      branches: [
+        { label: "예" },
+        {
+          label: "아니오",
+          result: "클러스터 전체 DNS나 CoreDNS의 ingress 정책 확인",
+        },
+      ],
+    },
+    { title: "egress 정책이 이 Pod를 선택함" },
+    { title: "kube-dns로 가는 53 UDP와 TCP 허용", tone: "accent" },
+  ]}
+/>
 
 정책 적용 전에 열려 있던 장수명 연결은 구현에 따라 계속 동작하므로 "일부만 죽는" 모습이 나오기도 한다. 대처는 default-deny egress와 DNS 허용 정책을 항상 한 쌍으로 배포하고, 적용 후 새 연결로 확인하는 것이다. 한계도 알아 둔다. NetworkPolicy v1에는 거부 규칙, 우선순위, 클러스터 전역 정책이 없다. 관리자 수준의 정책은 sig-network의 network-policy-api 프로젝트가 별도 CRD(AdminNetworkPolicy, 이를 잇는 ClusterNetworkPolicy)로 다루고, 구현체가 지원해야 동작한다. kube-network-policies도 ClusterNetworkPolicy용 설치본을 따로 제공한다.
 

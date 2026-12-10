@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:29:00.000Z
+modDatetime: 2026-12-10T13:10:00.000Z
 title: "Pod 간 통신 경로, CNI와 veth 그리고 VXLAN과 MTU"
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: Pod IP가 붙는 과정부터 veth, 노드 라우팅, VXLAN 캡슐화까지 패킷이 지나는 길과 오버레이에서 MTU가 줄어드는 이유를 정리한다.
 order: 22
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -60,19 +64,23 @@ IP 대역이 노드 단위로 묶여 있으므로, 목적지 IP만 보면 "어�
 
 네트워크 namespace(netns)는 인터페이스, IP, 라우팅 테이블을 따로 갖는 리눅스 커널의 격리 단위다. Pod마다 netns가 하나씩 있고, 그 안을 바깥과 이어 주는 것이 CNI의 일이다. CNI는 데몬이 아니라 실행 규약이다. 런타임이 플러그인 바이너리를 환경 변수와 함께 실행하고, 플러그인은 일을 마치면 결과 JSON을 돌려주고 끝난다. dockershim이 제거된 1.24부터 kubelet은 CNI를 직접 부르지 않고 런타임(containerd, CRI-O)이 부른다.
 
-```mermaid
-sequenceDiagram
-    participant K as kubelet
-    participant R as containerd
-    participant P as CNI plugin
-    K->>R: RunPodSandbox (CRI)
-    R->>R: Pod network namespace 생성
-    R->>P: ADD (CNI_NETNS, CNI_IFNAME=eth0)
-    P->>P: veth 쌍 생성, 한쪽을 eth0으로 이동
-    P->>P: IPAM으로 IP 할당, 경로 설정
-    P-->>R: 결과 JSON (IP, 경로)
-    R-->>K: sandbox 준비 완료
-```
+<SequenceTimeline
+  label="Pod sandbox를 만들 때 CNI 플러그인이 호출되는 순서"
+  participants={[
+    { id: "K", label: "kubelet" },
+    { id: "R", label: "containerd" },
+    { id: "P", label: "CNI 플러그인" },
+  ]}
+  items={[
+    { from: "K", to: "R", text: "RunPodSandbox (CRI)" },
+    { from: "R", to: "R", text: "Pod network namespace 생성" },
+    { from: "R", to: "P", text: "ADD (CNI_NETNS, CNI_IFNAME=eth0)" },
+    { from: "P", to: "P", text: "veth 쌍 생성, 한쪽을 eth0으로 이동" },
+    { from: "P", to: "P", text: "IPAM으로 IP 할당, 경로 설정" },
+    { from: "P", to: "R", text: "결과 JSON (IP, 경로)", reply: true },
+    { from: "R", to: "K", text: "sandbox 준비 완료", reply: true },
+  ]}
+/>
 
 설정은 `/etc/cni/net.d`에서, 바이너리는 `/opt/cni/bin`에서 읽는다. `CNI_COMMAND`는 ADD, DEL, CHECK, GC, VERSION 중 하나이고(CNI 1.1 명세에는 플러그인 준비 상태를 묻는 STATUS도 있다), Pod 삭제 때는 DEL로 되돌린다. 한편 많은 구현은 노드 간 경로와 정책을 동기화하려고 별도 에이전트 DaemonSet(kindnetd, calico-node, cilium-agent)을 함께 띄운다. 바이너리는 한 번 실행되고 끝나지만, 에이전트는 계속 돈다는 점이 다르다.
 
@@ -184,15 +192,28 @@ kind 직접 라우팅에서는 1472가 성공하고 1473은 `message too long`�
 
 ## 8. 이 원리 때문에 생기는 장애
 
-```mermaid
-flowchart TD
-    A[다른 노드 Pod로만 통신 실패] --> B{ip route get 으로 경로가 있는가}
-    B -- 없음 --> C[CNI 에이전트 상태와 로그 확인]
-    B -- 있음 --> D{노드 NIC에서 패킷이 나가는가}
-    D -- 안 나감 --> C
-    D -- 나가는데 상대 NIC에 안 옴 --> E[보안 그룹, 출발지 목적지 검사, 터널 포트 확인]
-    D -- 도착함 --> F[NetworkPolicy와 상대 노드 경로 확인]
-```
+<FlowSteps
+  label="다른 노드의 Pod로만 통신이 실패할 때의 진단 순서"
+  steps={[
+    { title: "다른 노드 Pod로만 통신 실패", tone: "danger" },
+    {
+      title: "ip route get으로 경로가 있는가?",
+      branches: [{ label: "있음" }, { label: "없음", goto: "agent" }],
+    },
+    {
+      title: "노드 NIC에서 패킷이 나가는가?",
+      branches: [
+        { label: "안 나감" },
+        {
+          label: "나가는데 상대 NIC에 안 옴",
+          result: "보안 그룹, 출발지 목적지 검사, 터널 포트 확인",
+        },
+        { label: "도착함", result: "NetworkPolicy와 상대 노드 경로 확인" },
+      ],
+    },
+    { id: "agent", title: "CNI 에이전트 상태와 로그 확인" },
+  ]}
+/>
 
 경로 하나가 지워지면 어떻게 보이는지 실제로 만들어 볼 수 있다. kind 노드는 일회용이라 안전하다.
 

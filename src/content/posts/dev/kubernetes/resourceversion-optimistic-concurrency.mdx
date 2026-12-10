@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:06:00.000Z
+modDatetime: 2026-12-10T13:10:00.000Z
 title: resourceVersion과 낙관적 동시성, 409 Conflict와 watch의 410 Gone
 featured: false
 draft: false
@@ -13,6 +14,9 @@ description: resourceVersion 하나로 쓰기 충돌(409)을 막고 watch를 이
 order: 4
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+
 ## 개요
 
 쿠버네티스에서는 컨트롤러, kubelet, kubectl, 사용자가 같은 오브젝트를 동시에 고친다. 그런데 API 서버는 오브젝트마다 락을 잡고 기다리지 않는다. 대신 모든 오브젝트에 붙은 `metadata.resourceVersion`이라는 값 하나로 두 가지를 해결한다. 하나는 "내가 읽은 뒤 누가 먼저 고쳤는가"를 알아내는 쓰기 충돌 감지이고, 다른 하나는 "어디까지 봤는가"를 가리키는 변경 스트림(watch)의 재개 지점이다.
@@ -21,17 +25,40 @@ order: 4
 
 이 글의 줄거리를 한 장으로 줄이면 다음과 같다.
 
-```mermaid
-flowchart LR
-  A[GET으로 읽기 rv=100] --> B[수정 후 PUT rv=100]
-  B -->|현재 rv와 같음| C[200 OK, rv 전진]
-  B -->|현재 rv와 다름| D[409 Conflict]
-  D --> A
-  A --> E[LIST 후 WATCH rv=N]
-  E -->|이력 있음| F[이벤트 수신]
-  E -->|이력 없음| G[410 Gone]
-  G --> A
-```
+<FlowSteps
+  label="resourceVersion으로 쓰기와 watch를 이어 가는 흐름"
+  steps={[
+    {
+      id: "read",
+      title: "GET으로 읽기 rv=100",
+      kind: "step",
+      branches: [{ label: "쓰기" }, { label: "watch", goto: "watch" }],
+    },
+    {
+      title: "수정 후 PUT rv=100",
+      kind: "step",
+      branches: [
+        { label: "현재 rv와 같음" },
+        {
+          label: "현재 rv와 다름: 409 Conflict",
+          goto: "read",
+          tone: "danger",
+        },
+      ],
+    },
+    { title: "200 OK, rv 전진", tone: "accent", end: true },
+    {
+      id: "watch",
+      title: "LIST 후 WATCH rv=N",
+      kind: "step",
+      branches: [
+        { label: "이력 있음" },
+        { label: "이력 없음: 410 Gone", goto: "read", tone: "danger" },
+      ],
+    },
+    { title: "이벤트 수신", tone: "accent" },
+  ]}
+/>
 
 ## 1. 락 대신 버전 비교를 쓰는 이유
 
@@ -74,22 +101,32 @@ Between them other objects moved the counter, so rv jumps by 3, not by 1.
 
 PUT(update) 요청에는 클라이언트가 읽었던 `resourceVersion`을 담는다. API 서버는 저장 단계에서 "현재 저장된 버전과 요청의 버전이 같을 때만" etcd 트랜잭션을 성공시킨다. 다르면 409 Conflict다. 공식 문서도 stale한 `resourceVersion`을 보내면 409를 돌려준다고 적는다.
 
-```mermaid
-sequenceDiagram
-  participant A as 컨트롤러 A
-  participant S as kube-apiserver
-  participant B as 컨트롤러 B
-  A->>S: GET cm/demo
-  S-->>A: rv=100, data=v1
-  B->>S: GET cm/demo
-  S-->>B: rv=100, data=v1
-  A->>S: PUT rv=100, data=v2
-  S-->>A: 200 OK, rv=101
-  B->>S: PUT rv=100, data=v3
-  S-->>B: 409 Conflict, 현재 rv=101
-  B->>S: GET cm/demo
-  S-->>B: rv=101, data=v2
-```
+<SequenceTimeline
+  label="같은 버전을 읽은 두 컨트롤러 중 늦게 쓴 쪽이 409를 받는 과정"
+  participants={[
+    { id: "A", label: "컨트롤러 A" },
+    { id: "S", label: "kube-apiserver" },
+    { id: "B", label: "컨트롤러 B" },
+  ]}
+  items={[
+    { from: "A", to: "S", text: "GET cm/demo" },
+    { from: "S", to: "A", text: "rv=100, data=v1", reply: true },
+    { from: "B", to: "S", text: "GET cm/demo" },
+    { from: "S", to: "B", text: "rv=100, data=v1", reply: true },
+    { from: "A", to: "S", text: "PUT rv=100, data=v2" },
+    { from: "S", to: "A", text: "200 OK, rv=101", reply: true },
+    { from: "B", to: "S", text: "PUT rv=100, data=v3" },
+    {
+      from: "S",
+      to: "B",
+      text: "409 Conflict, 현재 rv=101",
+      reply: true,
+      tone: "danger",
+    },
+    { from: "B", to: "S", text: "GET cm/demo" },
+    { from: "S", to: "B", text: "rv=101, data=v2", reply: true },
+  ]}
+/>
 
 같은 100을 읽은 두 클라이언트 중 먼저 쓴 쪽만 성공한다. 늦은 쪽은 409를 받고 최신본을 다시 읽어 자기 변경을 재적용한 뒤 다시 쓴다(client-go의 `retry.RetryOnConflict`가 이 패턴이다). 이 거절 덕분에 B가 A의 변경을 모르고 덮어쓰는 일이 없다.
 
@@ -124,14 +161,26 @@ kubectl replace -f /tmp/demo-old.yaml
 
 폴링은 구현이 쉽지만 변경이 늦게 보이고 낭비가 크다. 그래서 컨트롤러는 먼저 list로 현재 상태와 그 시점의 rv를 받고, 그 rv부터 `watch=true&resourceVersion=N`으로 이어 붙인다. 서버는 N 이후의 변경만 `ADDED`, `MODIFIED`, `DELETED` 이벤트로 흘려보낸다. 연결이 끊기면 마지막으로 본 rv에서 다시 건다. 이것은 로그 기반 복제에서 "마지막으로 처리한 오프셋부터 다시 읽는" 구조와 같다.
 
-```mermaid
-flowchart TD
-  L[LIST rv=0 또는 최신] --> W[WATCH rv = list의 rv]
-  W --> E[이벤트 수신, 캐시 갱신, rv 전진]
-  E -->|단순 끊김| W
-  E -->|410 Gone, rv 만료| R[로컬 캐시 폐기]
-  R --> L
-```
+<FlowSteps
+  label="list와 watch로 캐시를 이어 붙이는 Reflector의 흐름"
+  steps={[
+    { id: "list", title: "LIST rv=0 또는 최신" },
+    { id: "watch", title: "WATCH rv = list의 rv" },
+    {
+      title: "이벤트 수신, 캐시 갱신, rv 전진",
+      kind: "step",
+      branches: [
+        { label: "단순 끊김", goto: "watch" },
+        { label: "410 Gone, rv 만료", tone: "danger" },
+      ],
+    },
+    {
+      title: "로컬 캐시 폐기",
+      tone: "danger",
+      branches: [{ goto: "list" }],
+    },
+  ]}
+/>
 
 client-go의 Reflector가 하는 일을 의사코드로 줄이면 아래와 같다.
 

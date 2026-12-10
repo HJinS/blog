@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:24:00.000Z
-modDatetime: 2026-12-10T08:17:00.000Z
+modDatetime: 2026-12-10T13:10:00.000Z
 title: requests와 limits, QoS 클래스, cgroup
 featured: false
 draft: false
@@ -14,6 +14,8 @@ description: requests와 limits 네 숫자가 스케줄러, kubelet, 커널을 �
 order: 18
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 import QosCalculator from "@/components/interactive/qos/QosCalculator";
 
 ## 개요
@@ -32,14 +34,17 @@ import QosCalculator from "@/components/interactive/qos/QosCalculator";
 
 예시로 컨테이너 하나가 `requests: cpu 250m, memory 64Mi`, `limits: cpu 500m, memory 128Mi`를 갖는다고 하자. 같은 숫자가 단계마다 다르게 쓰인다.
 
-```mermaid
-flowchart LR
-  A[Pod spec<br/>req 250m/64Mi<br/>lim 500m/128Mi] --> B[apiserver<br/>qosClass 계산]
-  B --> C[scheduler<br/>requests 합만 비교]
-  C --> D[kubelet<br/>cgroup 값 계산]
-  D --> E[containerd, runc<br/>cgroup 파일 기록]
-  E --> F[커널<br/>throttle, OOM kill]
-```
+<FlowSteps
+  label="requests와 limits 네 숫자가 단계마다 쓰이는 방식"
+  steps={[
+    { title: "Pod spec", detail: "req 250m/64Mi, lim 500m/128Mi" },
+    { title: "apiserver", detail: "qosClass 계산" },
+    { title: "scheduler", detail: "requests 합만 비교" },
+    { title: "kubelet", detail: "cgroup 값 계산" },
+    { title: "containerd, runc", detail: "cgroup 파일 기록" },
+    { title: "커널", detail: "throttle, OOM kill", tone: "accent" },
+  ]}
+/>
 
 - apiserver는 requests와 limits가 달라 이 Pod를 Burstable로 기록한다.
 - scheduler는 250m과 64Mi가 남는 노드를 고른다. 500m과 128Mi라는 limits는 계산에 넣지 않는다.
@@ -172,17 +177,26 @@ docker exec lab-worker sh -c 'grep -E "nr_periods|nr_throttled|throttled_usec" <
 
 메모리는 회수할 수 없는 자원이라 CPU처럼 멈출 수 없다. 사용량이 `memory.max`에 닿으면 커널은 먼저 그 cgroup의 페이지 캐시 등을 회수하고, 그래도 모자라면 그 cgroup 안에서 OOM killer를 돌린다. 이 과정은 [오버커밋과 OOM killer 글](/posts/cs/os/overcommit-thrashing-oom-killer/)의 cgroup 판이다.
 
-```mermaid
-sequenceDiagram
-  participant K as 커널
-  participant R as containerd
-  participant L as kubelet
-  K->>K: 사용량이 memory.max에 도달
-  K->>K: 회수 실패, cgroup OOM kill
-  R->>L: 컨테이너 종료 보고
-  L->>L: OOMKilled, exit 137 기록
-  L->>R: 재시작 정책과 백오프에 따라 재생성
-```
+<SequenceTimeline
+  label="메모리 limit에 닿은 컨테이너가 OOM kill되고 보고되는 순서"
+  participants={[
+    { id: "K", label: "커널" },
+    { id: "R", label: "containerd" },
+    { id: "L", label: "kubelet" },
+  ]}
+  items={[
+    { from: "K", to: "K", text: "사용량이 memory.max에 도달" },
+    {
+      from: "K",
+      to: "K",
+      text: "회수 실패, cgroup OOM kill",
+      tone: "danger",
+    },
+    { from: "R", to: "L", text: "컨테이너 종료 보고" },
+    { from: "L", to: "L", text: "OOMKilled, exit 137 기록" },
+    { from: "L", to: "R", text: "재시작 정책과 백오프에 따라 재생성" },
+  ]}
+/>
 
 중요한 점은 kubelet이 죽이는 것이 아니라는 사실이다. kubelet은 사후에 `lastState.terminated.reason: OOMKilled`, `exitCode: 137`(128 + SIGKILL 9)을 기록할 뿐이다. 반복되면 CrashLoopBackOff가 된다. 확인은 다음처럼 한다.
 

@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:37:00.000Z
+modDatetime: 2026-12-10T13:10:00.000Z
 title: Pod 장애 추적 순서, Pending에서 OOMKilled까지
 featured: false
 draft: false
@@ -12,6 +13,8 @@ tags:
 description: STATUS 문자열을 증상으로만 보고 Events와 lastState에서 원인을 확정하는 순서로 Pending, ImagePullBackOff, CrashLoopBackOff, OOMKilled를 추적한다.
 order: 29
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 
 ## 개요
 
@@ -31,17 +34,33 @@ Pod가 안 뜬다는 신고를 받으면 먼저 `kubectl get pod`의 STATUS 열�
 
 STATUS를 증상으로, Events와 `lastState`를 증거로 나누어 읽는 것이 이 글 전체의 원칙이다. 증상을 보고 아래 순서로 분기하면 대부분 한두 번의 조회로 원인에 닿는다.
 
-```mermaid
-flowchart TD
-  S[증상: Pod가 정상이 아님] --> N[NODE 열에 노드 이름이 있는가]
-  N -- 없음 --> P[Pending]
-  N -- 있음 --> R[RESTARTS가 늘고 있는가]
-  R -- 아니오 --> I[ImagePullBackOff 또는 ContainerCreating]
-  R -- 예 --> C[CrashLoopBackOff 또는 OOMKilled]
-  P --> E1[describe 의 Events: FailedScheduling]
-  I --> E2[describe 의 Events: Failed to pull, FailedMount]
-  C --> E3[lastState.terminated 의 reason과 exitCode, logs --previous]
-```
+<FlowSteps
+  label="Pod 증상에서 원인을 찾는 분기"
+  steps={[
+    { title: "증상: Pod가 정상이 아님" },
+    {
+      title: "NODE 열에 노드 이름이 있는가?",
+      branches: [{ label: "있음" }, { label: "없음", goto: "pending" }],
+    },
+    {
+      title: "RESTARTS가 늘고 있는가?",
+      branches: [{ label: "예" }, { label: "아니오", goto: "image" }],
+    },
+    { title: "CrashLoopBackOff 또는 OOMKilled", tone: "danger" },
+    {
+      title: "lastState.terminated의 reason과 exitCode, logs --previous",
+      end: true,
+    },
+    {
+      id: "image",
+      title: "ImagePullBackOff 또는 ContainerCreating",
+      tone: "danger",
+    },
+    { title: "describe의 Events: Failed to pull, FailedMount", end: true },
+    { id: "pending", title: "Pending", tone: "danger" },
+    { title: "describe의 Events: FailedScheduling" },
+  ]}
+/>
 
 첫 분기는 NODE 열이다. 노드가 아직 없으면 스케줄러 단계에서 막힌 것이고, 노드가 있으면 kubelet이 일을 시작한 이후다. 이 분기 하나로 의심할 컴포넌트가 스케줄러와 kubelet 중 하나로 줄어든다.
 
@@ -91,14 +110,37 @@ Warning  FailedScheduling  0/2 nodes are available: 1 Insufficient cpu,
 
 노드가 정해지면 kubelet이 샌드박스(Pod sandbox, Pod의 네트워크 네임스페이스를 잡아 두는 pause 컨테이너)를 만들고, 볼륨을 마운트하고, 이미지를 받고, 컨테이너를 시작한다. 이 순서 중 어디서 막히는지가 STATUS로 갈린다.
 
-```mermaid
-flowchart LR
-  A[샌드박스 생성] --> B[볼륨 마운트]
-  B --> C[이미지 풀]
-  C --> D[컨테이너 시작]
-  B -. 실패 .-> X1[FailedMount, ContainerCreating에 머묾]
-  C -. 실패 .-> X2[ErrImagePull, 이어서 ImagePullBackOff]
-```
+<FlowSteps
+  label="노드 배정 뒤 컨테이너가 시작되기까지의 단계와 실패"
+  steps={[
+    { title: "샌드박스 생성" },
+    {
+      title: "볼륨 마운트",
+      kind: "step",
+      branches: [
+        {},
+        {
+          label: "실패",
+          result: "FailedMount, ContainerCreating에 머묾",
+          tone: "danger",
+        },
+      ],
+    },
+    {
+      title: "이미지 풀",
+      kind: "step",
+      branches: [
+        {},
+        {
+          label: "실패",
+          result: "ErrImagePull, 이어서 ImagePullBackOff",
+          tone: "danger",
+        },
+      ],
+    },
+    { title: "컨테이너 시작", tone: "accent" },
+  ]}
+/>
 
 이미지 풀이 실패하면 처음에는 `ErrImagePull`이 되고, 재시도 간격이 늘어나는 동안 `ImagePullBackOff`가 된다. 공식 문서에 따르면 이 대기는 늘어나다가 kubelet 코드에 고정된 상한인 300초(5분)에서 멈춘다. 그래서 STATUS가 두 문자열 사이를 오갈 수 있다. 같은 `describe` 명령으로 이벤트를 보면 원문 예상 출력은 다음 순서다.
 
