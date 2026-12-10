@@ -15,7 +15,10 @@ export type StepPlayer = {
  * Step position over `total` steps with auto play. Manual navigation stops
  * playback; playing from the end starts over.
  */
-export function useStepPlayer(total: number): StepPlayer {
+export function useStepPlayer(
+  total: number,
+  intervalMs: number = PLAY_INTERVAL_MS
+): StepPlayer {
   const [position, setPosition] = useState(0);
   const [playing, setPlaying] = useState(false);
 
@@ -27,10 +30,10 @@ export function useStepPlayer(total: number): StepPlayer {
     }
     const timer = window.setTimeout(
       () => setPosition(current => Math.min(total, current + 1)),
-      PLAY_INTERVAL_MS
+      intervalMs
     );
     return () => window.clearTimeout(timer);
-  }, [playing, position, total]);
+  }, [playing, position, total, intervalMs]);
 
   const goTo = (next: number) => {
     setPlaying(false);
