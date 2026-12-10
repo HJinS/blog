@@ -122,7 +122,54 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 
 ---
 
-## 7. 배포 전 확인 명령어
+## 7. 도표: mermaid와 정적 다이어그램 컴포넌트
+
+**mermaid 코드 블록**은 그대로 쓰면 됩니다. `src/utils/remarkMermaid.ts`가 블록을 자리표시자로 바꾸고, `src/scripts/mermaid.ts`가 도표가 있는 글에서만 mermaid(npm 패키지)를 불러와 그립니다. 색은 `src/utils/mermaidTheme.ts`가 사이트 색 토큰에서 만들고, 라이트·다크 전환 때 다시 그립니다. 카드 테두리와 가로 스크롤은 `src/styles/diagrams.css`에 있습니다.
+
+- 라벨은 글의 언어(한국어)로 씁니다. 긴 라벨은 약 150px에서 줄바꿈되며, 줄을 직접 나누려면 `<br/>`을 씁니다.
+- 판단(마름모) 노드는 강조색으로 칠해지므로 실제 분기에만 씁니다.
+
+**mermaid로 보기 좋게 안 나오는 도표**는 `src/components/diagrams/`의 Astro 컴포넌트(클라이언트 JS 없음)를 씁니다. 데이터만 넘기면 되고, 잘못된 id는 빌드 때 오류가 납니다.
+
+- `FlowSteps.astro`: 위에서 아래로 가는 단계와 판단. 판단에서 이어지는 가지 하나는 아래 연결선에, 나머지는 오른쪽(좁은 화면은 아래)에 결과(`result`)나 다른 단계로 이동(`goto`, 대상 단계의 `id`)으로 표시합니다. `tone`: `default`, `accent`, `danger`, `muted`. 사용 예: `serviceaccount-projected-token.mdx` 4절
+- `SequenceTimeline.astro`: 참여자(열)와 시간 순서 메시지(행). 메시지는 `{ from, to, text, reply?, tone? }`(`from`과 `to`가 같으면 자기 호출), 메모는 `{ note, over }`(`over`는 참여자 1명 또는 `[시작, 끝]`)입니다. 메시지에 번호가 붙고, 열이 좁아지면 카드 안에서 가로로 스크롤됩니다. 사용 예: `two-phase-commit.mdx` 2절
+
+```mdx
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+
+<FlowSteps
+  label="probe 판정"
+  steps={[
+    { id: "run", title: "probe 실행" },
+    {
+      title: "failureThreshold 도달?",
+      branches: [
+        { label: "예" },
+        { label: "아니오", goto: "run" },
+      ],
+    },
+    { title: "실패 확정", tone: "danger" },
+  ]}
+/>
+
+<SequenceTimeline
+  label="요청 흐름"
+  participants={[
+    { id: "C", label: "클라이언트" },
+    { id: "S", label: "서버" },
+  ]}
+  items={[
+    { from: "C", to: "S", text: "요청" },
+    { note: "처리", over: "S" },
+    { from: "S", to: "C", text: "응답", reply: true },
+  ]}
+/>
+```
+
+---
+
+## 8. 배포 전 확인 명령어
 
 글 작성을 마친 후 아래 명령어로 빌드 및 포맷 이상 유무를 확인할 수 있습니다.
 

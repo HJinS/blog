@@ -1,0 +1,204 @@
+---
+/**
+ * Static step-and-branch flow chart (no client JS). Steps run top to bottom;
+ * a decision continues down with one branch and shows the others as exits on
+ * the right (below on narrow screens). See NOTE.md for usage.
+ */
+import { resolveFlow, type FlowStep, type FlowTone } from "./flowModel";
+
+type Props = {
+  steps: readonly FlowStep[];
+  /** Short text under the chart. */
+  caption?: string;
+  /** Accessible name of the chart when there is no caption. */
+  label?: string;
+};
+
+const { steps, caption, label } = Astro.props;
+const resolved = resolveFlow(steps);
+
+const CARD_TONE: Record<FlowTone, string> = {
+  default: "border-border bg-muted/40",
+  accent: "border-accent/60 bg-accent/10",
+  danger: "border-red-500/60 bg-red-500/10",
+  muted: "border-border border-dashed",
+};
+const DECISION_CARD = "border-accent/50 bg-accent/5";
+const CHIP_TONE: Record<FlowTone, string> = {
+  default: "border-border bg-muted/40 text-foreground",
+  accent: "border-accent/60 bg-accent/10 text-accent",
+  danger: "border-red-500/60 bg-red-500/10 text-red-700 dark:text-red-300",
+  muted: "border-border border-dashed text-muted-foreground",
+};
+
+function cardTone(kind: "step" | "decision", tone: FlowTone): string {
+  return kind === "decision" && tone === "default"
+    ? DECISION_CARD
+    : CARD_TONE[tone];
+}
+---
+
+<figure
+  class="flow not-prose border-border bg-background text-foreground my-8 rounded-xl border p-3 sm:p-5"
+  data-diagram="flow"
+  data-pagefind-ignore
+  aria-label={caption ? undefined : label}
+>
+  <ol class="m-0 list-none p-0">
+    {
+      resolved.map(step => (
+        <li class="grid gap-x-4 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
+          <div
+            class={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 ${cardTone(step.kind, step.tone)}`}
+          >
+            <span
+              class={step.kind === "decision" ? "badge decision" : "badge"}
+              aria-hidden="true"
+            >
+              <span>{step.number}</span>
+            </span>
+            <div class="min-w-0 pt-px">
+              <p class="text-sm leading-snug font-semibold break-keep">
+                <span class="sr-only">
+                  {step.number}단계{step.kind === "decision" ? " 판단" : ""}:
+                </span>
+                {step.title}
+              </p>
+              {step.detail && (
+                <p class="text-muted-foreground mt-0.5 text-xs leading-snug break-keep">
+                  {step.detail}
+                </p>
+              )}
+            </div>
+          </div>
+          {step.exits.length > 0 && (
+            <ul class="exits m-0 flex list-none flex-col justify-center gap-1.5 p-0">
+              {step.exits.map(exit => (
+                <li class="exit flex min-w-0 items-center gap-1.5 text-xs">
+                  <span class="text-muted-foreground shrink-0">
+                    {exit.label}
+                  </span>
+                  <span class="text-muted-foreground" aria-hidden="true">
+                    →
+                  </span>
+                  <span
+                    class={`min-w-0 rounded border px-1.5 py-0.5 break-keep ${CHIP_TONE[exit.tone]} ${exit.result ? "font-semibold" : ""}`}
+                  >
+                    {exit.result ??
+                      `${exit.target?.number}단계로 (${exit.target?.title})`}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {step.continues && (
+            <div class="connector col-start-1">
+              <span class="line" aria-hidden="true" />
+              {step.continueLabel && (
+                <span class="text-muted-foreground text-xs">
+                  {step.continueLabel}
+                </span>
+              )}
+            </div>
+          )}
+        </li>
+      ))
+    }
+  </ol>
+  {
+    caption && (
+      <figcaption class="text-muted-foreground mt-3 text-center text-xs">
+        {caption}
+      </figcaption>
+    )
+  }
+</figure>
+
+<style>
+  /* Step number: a circle for steps, a diamond for decisions. */
+  .badge {
+    position: relative;
+    display: grid;
+    flex-shrink: 0;
+    place-items: center;
+    width: 1.5rem;
+    height: 1.5rem;
+    border: 1px solid var(--border);
+    border-radius: 9999px;
+    background: var(--background);
+    color: var(--muted-foreground);
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .badge.decision {
+    border: 0;
+    color: var(--accent);
+  }
+
+  .badge.decision::before {
+    position: absolute;
+    inset: 0.2rem;
+    border: 1px solid var(--accent);
+    border-radius: 0.15rem;
+    background: var(--background);
+    content: "";
+    transform: rotate(45deg);
+  }
+
+  .badge > span {
+    position: relative;
+  }
+
+  /* Vertical arrow to the next step, lined up under the badge. */
+  .connector {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    height: 1.75rem;
+    padding-left: calc(0.75rem + 0.75rem - 0.5px);
+  }
+
+  .connector .line {
+    position: relative;
+    align-self: stretch;
+    border-left: 1px solid var(--muted-foreground);
+    opacity: 0.7;
+  }
+
+  .connector .line::after {
+    position: absolute;
+    bottom: 0;
+    left: -4.5px;
+    border: 4px solid transparent;
+    border-top: 6px solid var(--muted-foreground);
+    border-bottom: 0;
+    content: "";
+  }
+
+  /* Exits sit under the card on narrow screens, indented like a branch. */
+  .exits {
+    margin-top: 0.375rem;
+    padding-left: 1.5rem;
+  }
+
+  .exit::before {
+    flex-shrink: 0;
+    color: var(--muted-foreground);
+    content: "↳";
+  }
+
+  @media (min-width: 640px) {
+    .exits {
+      margin-top: 0;
+      padding-left: 0;
+    }
+
+    /* A short dashed line from the card to the exit. */
+    .exit::before {
+      width: 1rem;
+      border-top: 1px dashed var(--muted-foreground);
+      content: "";
+    }
+  }
+</style>
