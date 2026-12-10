@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-09-09T00:00:00.000Z
-modDatetime: 2026-12-10T12:00:40.000Z
+modDatetime: 2026-12-10T13:04:12.000Z
 title: "Kafka 기본 구조: 이벤트 스트리밍, 클러스터, 복제와 ISR, Log Compaction"
 slug: kafka-architecture-fundamentals
 featured: false
@@ -425,13 +425,15 @@ Producer -> Broker 0 (Leader) ✅ 즉시 저장
 | 정책 | 동작 | 속도 | 손실 위험 | 사용처 |
 |------|------|------|----------|--------|
 | `acks=0` | Broker에 보내고 응답 안 기다림 | 매우 빠름 | 높음 | 로그 |
-| `acks=1` | Leader만 확인 (기본값) | 빠름 | 중간 | 대부분 |
-| `acks=all` | Leader + Follower 모두 확인 | 느림 | 낮음 | 금융, 주문 |
+| `acks=1` | Leader만 확인 (Kafka 2.x까지 기본값) | 빠름 | 중간 | 대부분 |
+| `acks=all` | Leader + ISR의 Follower 모두 확인 (Kafka 3.0부터 기본값) | 느림 | 낮음 | 금융, 주문 |
+
+Kafka 3.0부터 프로듀서 기본값은 `acks=all`이고 멱등성(`enable.idempotence=true`)도 켜져 있다(KIP-679). `acks=all`이 기다리는 대상은 "그 순간의 ISR 전체"라서, ISR이 리더 하나로 줄면 리더만 받아도 응답이 간다. 손실을 막으려면 `min.insync.replicas`를 2 이상으로 두어 ISR이 그보다 작을 때 쓰기를 `NOT_ENOUGH_REPLICAS`로 거절하게 한다.
 
 **작동 방식**:
 
 ```
-acks=1 (권장 - 균형)
+acks=1 (빠름 - 리더 장애 시 손실 가능)
 ├─ Producer -> Broker 0 (Leader)
 ├─ Broker 0: "받았어!" (즉시)
 ├─ Producer: 응답받고 다음 메시지
@@ -445,7 +447,7 @@ acks=all (안전 - 느림)
 └─ Producer: 응답받고 다음 메시지
 ```
 
-아래 보드에서 acks별로 메시지를 쓰고 리더 브로커를 멈춰 볼 수 있다. 「acks=1 직후 리더 장애」는 팔로워가 따라잡기 전에 리더가 멈추면 응답까지 받은 메시지가 사라지는 경우이고, 「acks=all 직후 리더 장애」는 같은 순서에서 메시지가 새 리더에 남는 경우다. 「min.insync.replicas=2」는 ISR이 줄었을 때 acks=all 쓰기가 거절되는 모습이다. 참고로 Kafka 3.0부터 프로듀서 기본값은 `acks=all`이다.
+아래 보드에서 acks별로 메시지를 쓰고 리더 브로커를 멈춰 볼 수 있다. 「acks=1 직후 리더 장애」는 팔로워가 따라잡기 전에 리더가 멈추면 응답까지 받은 메시지가 사라지는 경우이고, 「acks=all 직후 리더 장애」는 같은 순서에서 메시지가 새 리더에 남는 경우다. 「min.insync.replicas=2」는 ISR이 줄었을 때 acks=all 쓰기가 거절되는 모습이다.
 
 <KafkaReplicationBoard client:visible initialPreset="acks-one-loss" />
 
@@ -461,7 +463,9 @@ Partition 0
 
 만약 Broker 0이 크래시:
 -> ISR [0, 1, 2] 중에서만 새 Leader 선출
--> Broker 2 선출 (최신 데이터 가짐)
+-> 복제본 목록 [0, 1, 2] 순서에서 살아 있는 첫 ISR 멤버인 Broker 1 선출
+   (가장 최신 데이터를 가진 브로커를 찾는 것이 아니다. ISR 멤버는 모두
+    high watermark까지는 같은 데이터를 갖고 있다)
 -> 데이터 손실 최소화 ✅
 
 만약 Broker 1이 느려짐:
@@ -475,7 +479,7 @@ Partition 0
 - ISR 멤버 = Leader와 거의 같은 데이터
 - 다른 Broker = 오래된 데이터 -> Leader 되면 손실!
 
-아래 보드는 위 두 경우를 단계별로 보여 준다. 리더가 멈추면 컨트롤러는 복제본 목록 순서에서 살아 있는 첫 ISR 멤버를 새 리더로 고르므로, 이 예시에서는 Broker 2가 아니라 Broker 1이 리더가 된다. 「Broker 1이 느려짐」에서는 ISR이 줄었다가 다시 늘어난다.
+아래 보드는 위 두 경우를 단계별로 보여 준다. 「리더 Broker 0 장애」에서는 Broker 1이 새 리더가 되고, 「Broker 1이 느려짐」에서는 ISR이 줄었다가 다시 늘어난다.
 
 <KafkaReplicationBoard client:visible initialPreset="leader-crash" />
 
@@ -966,8 +970,8 @@ ProduceRequest => RequiredAcks Timeout [TopicName [Partition MessageSetSize Mess
                  
 RequiredAcks: int16
   <- 0: Broker는 응답 안 보냄 (fire-and-forget)
-  <- 1: Leader만 로그에 기록되면 ACK 보냄 (기본값)
-  <- -1: 모든 ISR이 복제되면 ACK 보냄 (Most Safe)
+  <- 1: Leader만 로그에 기록되면 ACK 보냄
+  <- -1: 모든 ISR이 복제되면 ACK 보냄 (Most Safe, 자바 프로듀서는 Kafka 3.0부터 기본값)
 
 Timeout: int32 (밀리초)
   <- Broker가 RequiredAcks를 기다리는 최대 시간
@@ -1077,7 +1081,7 @@ ACK 정책 적용:
 |---------|------|---------|----------------|
 | **0** | Broker 응답 안 대기 | 최소 | 높음 (Broker 실패 시) |
 | **1** | Leader만 기록 | 중간 | 중간 (Leader 실패 후 선출 전 손실 가능) |
-| **-1** (all) | 모든 ISR 기록 | 최대 | 최소 (ISR 전체 실패 불가능) |
+| **-1** (all) | 모든 ISR 기록 | 최대 | 최소 (`min.insync.replicas` 이상이 받아야 응답하도록 설정했을 때) |
 
 ### Idempotent Producer (중복 방지)
 
@@ -1499,6 +1503,9 @@ Kafka는 단순한 메시지 큐가 아니다. **분산 커밋 로그** 아키�
 | [A Guide To The Kafka Protocol - Produce API](https://cwiki.apache.org/confluence/display/KAFKA/A+Guide+To+The+Kafka+Protocol#AGuideToTheKafkaProtocol-Produce) | ProduceRequest/Response 프로토콜, RequiredAcks 정책 |
 | [Idempotent Producer Design](https://cwiki.apache.org/confluence/display/KAFKA/Idempotent+Producer) | ProducerId, Sequence Number, 중복 제거 메커니즘 |
 | [Transactional Messaging in Kafka](https://cwiki.apache.org/confluence/display/KAFKA/Transactional+Messaging+in+Kafka) | Transaction 설계, InitPhase/SendPhase/EndPhase 흐름 |
+| [KIP-679: Producer will enable the strongest delivery guarantee by default](https://cwiki.apache.org/confluence/display/KAFKA/KIP-679%3A+Producer+will+enable+the+strongest+delivery+guarantee+by+default) | Kafka 3.0부터 `acks=all`, `enable.idempotence=true` 기본값 |
+| [Apache Kafka 문서 - min.insync.replicas](https://kafka.apache.org/documentation/#topicconfigs_min.insync.replicas) | `acks=all` 쓰기에 필요한 최소 ISR 수, `NOT_ENOUGH_REPLICAS` |
+| [Kafka 소스 - PartitionChangeBuilder.java](https://github.com/apache/kafka/blob/trunk/metadata/src/main/java/org/apache/kafka/controller/PartitionChangeBuilder.java) | KRaft 컨트롤러의 리더 선출: 복제본 목록(targetReplicas) 순서에서 ISR에 있고 살아 있는 첫 브로커 |
 
 ### 기술 블로그 & 참고 자료
 
