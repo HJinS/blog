@@ -8,7 +8,7 @@ import {
   TextField,
   WidgetFrame,
   secondaryButton,
-} from "../controls";
+} from "../../controls";
 import {
   MAX_REPLICAS,
   MIN_REPLICAS,

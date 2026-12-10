@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:16:00.000Z
+modDatetime: 2026-12-10T10:32:00.000Z
 title: probe, startup과 liveness와 readiness가 각각 막는 것
 featured: false
 draft: false
@@ -12,6 +13,8 @@ tags:
 description: startup, liveness, readiness probe가 kubelet에서 어떤 순서로 실행되고 실패했을 때 재시작과 트래픽 제외 중 무엇을 일으키는지 실습과 함께 정리한다.
 order: 11
 ---
+
+import ProbeTimeline from "@/components/interactive/timeline/probes/ProbeTimeline";
 
 ## 개요
 
@@ -116,17 +119,18 @@ kubectl get pods -n lab -l app=probe-demo -w
 
 liveness probe(라이브니스 프로브)는 프로세스가 회복 불가능한 상태인지를 본다. 임계를 넘으면 kubelet이 그 컨테이너를 재시작한다. 죽이는 방식은 Pod 삭제와 같은 정상 종료다. 먼저 SIGTERM을 보내고, 종료 유예 시간(`terminationGracePeriodSeconds`, 기본 30초)이 지나도 살아 있으면 SIGKILL로 강제 종료한다. liveness나 startup probe에 probe 레벨 `terminationGracePeriodSeconds`를 두면 이 경우에 한해 Pod 값을 덮어쓴다. 이 필드는 v1.28에서 stable이 되었고, readiness에는 설정할 수 없다.
 
-재시작은 즉시 반복되지 않는다. 컨테이너가 다시 죽으면 kubelet은 10초, 20초, 40초 식으로 지수 백오프(exponential backoff, 실패할 때마다 대기를 두 배로 늘리는 방식) 지연을 두고 다시 띄우며 상한은 300초(5분)이다. 컨테이너가 10분 동안 문제없이 돌면 대기 시간이 처음으로 돌아간다. 백오프 대기 중인 상태가 `CrashLoopBackOff`다.
+재시작이 계속 즉시 반복되지는 않는다. kubelet은 컨테이너를 다시 띄우기 전에, 직전에 종료된 컨테이너의 종료 시각부터 백오프(backoff) 시간이 지났는지 본다([`doBackOff`](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/pkg/kubelet/kuberuntime/kuberuntime_manager.go#L2900-L2932)). 처음 죽었을 때는 백오프 기록이 없으므로 기다리지 않고 바로 다시 띄우고, 이때 다음 대기 시간을 초깃값 10초로 잡는다. 그 뒤로 다시 죽으면 10초, 20초, 40초 식으로 지수 백오프(exponential backoff, 실패할 때마다 대기를 두 배로 늘리는 방식) 지연을 두고 다시 띄우며 상한은 300초(5분)이다([초깃값](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/pkg/kubelet/kubelet.go#L180-L181), [상한](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/pkg/kubelet/apis/config/v1beta1/defaults.go#L44-L45), [두 배 계산](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/staging/src/k8s.io/client-go/util/flowcontrol/backoff.go#L96-L131)). 마지막 재시작 뒤 상한의 두 배(기본 10분)가 지나서 죽으면 기록이 만료되어([만료 조건](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/staging/src/k8s.io/client-go/util/flowcontrol/backoff.go#L181-L187)), 첫 재시작처럼 바로 다시 띄우고 대기도 10초부터 다시 센다. 백오프 대기 중인 상태가 `CrashLoopBackOff`다. liveness 실패로 kubelet이 직접 죽인 경우에는 죽인 직후 같은 동기화에서 그보다 앞서 종료된 컨테이너의 기록으로 판단하므로, 컨테이너가 백오프보다 오래 살아 있었다면 대기 없이 다시 뜨기도 한다.
 
 v1.37 기준으로 노드마다 이 상한을 kubelet 설정(`crashLoopBackOff.maxContainerRestartPeriod`)으로 낮출 수 있고(KubeletCrashLoopBackOffMax, v1.35부터 beta로 기본 활성), 시작 1초와 상한 60초로 줄이는 ReduceDefaultCrashLoopBackOffDecay는 alpha라 기본으로 꺼져 있다. 관련 상태 전이는 [Pod 라이프사이클](/posts/dev/kubernetes/pod-lifecycle-phase-condition/)에서 다뤘다.
 
 ```
 liveness fails -> SIGTERM -> (grace period) -> SIGKILL -> wait -> start again
 
-crash count   1     2     3     4     5      6      7 ...
-wait before   10s   20s   40s   80s   160s   300s   300s (cap)
+(each container dies right after it starts)
+crash count   1    2     3     4     5     6      7      8 ...
+wait before   0s   10s   20s   40s   80s   160s   300s   300s (cap)
 STATUS        Running while up, CrashLoopBackOff while waiting
-reset         runs 10 min without trouble -> wait goes back to 10s
+reset         dies 10+ min after the last restart -> restart at once, next wait 10s
 ```
 
 실습에서 liveness만 실패시켜 본다. 앞 단계에서 만든 Pod 하나의 `/tmp/healthy`를 지우면 된다. `$POD`는 probe-demo Pod 중 하나의 이름이다.
@@ -170,6 +174,10 @@ kubectl get endpointslices -n lab -l kubernetes.io/service-name=probe-demo \
 해당 Pod만 READY 0/1이 되고 RESTARTS는 0 그대로다. 엔드포인트 중 하나가 ready=false로 바뀐다(버전과 구현에 따라 목록에서 빠져 보일 수도 있다). 파일을 다시 만들면 몇 초 안에 Ready로 돌아온다. 한 가지 더, 문서에 따르면 컨테이너가 Ready가 아닌 동안 readiness probe는 Pod를 빨리 Ready로 만들기 위해 `periodSeconds` 간격과 다른 시점에도 실행될 수 있다.
 
 readiness와 liveness는 서로를 기다리지 않는다. 공식 문서도 liveness probe는 readiness probe의 성공을 기다리지 않으니, liveness를 늦게 시작하고 싶다면 `initialDelaySeconds`나 startup probe를 쓰라고 안내한다. "Ready가 된 다음부터 liveness가 돈다"고 가정하면 기동 중 재시작을 설명하지 못한다.
+
+지금까지의 규칙을 아래 타임라인에서 직접 돌려 볼 수 있다. 세 probe의 값과 앱의 기동 시간, 일시 장애를 바꾸면 probe가 나가는 시각(✓, ✗ 옆 숫자는 연속 횟수), Pod Ready 전환, 컨테이너 재시작이 시간축에 찍힌다. startupProbe를 켜고 끄면 liveness와 readiness가 막히는 구간이 생기고 사라진다. 위젯은 kubelet 코드를 따라 probe를 Pod 시작 때 생긴 워커의 `periodSeconds` 틱에만 실행하고, `initialDelaySeconds`는 컨테이너 시작부터 센다. 그래서 3절 예처럼 `initialDelaySeconds`가 `periodSeconds`보다 짧으면 첫 probe는 initialDelay가 지난 뒤의 첫 틱에 나간다(워커와 컨테이너가 같이 시작했다고 본 위젯에서는 5초가 아니라 10초). startup probe가 있을 때도 `initialDelaySeconds`는 startup 통과 시각이 아니라 컨테이너 시작부터 흐른다.
+
+<ProbeTimeline client:visible />
 
 ## 6. 점검 방식 네 가지
 
@@ -215,5 +223,8 @@ probe 세 종류는 같은 메커니즘, 곧 kubelet의 연속 실패 판정을 
 - [Liveness, Readiness, and Startup Probes (Kubernetes concepts)](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
 - [Configure Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/)
 - [Pod Lifecycle: container restart policy와 백오프](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/)
+- [kubelet 소스: 재시작 백오프 판단 `doBackOff`](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/pkg/kubelet/kuberuntime/kuberuntime_manager.go#L2900-L2932)
+- [kubelet 소스: 재시작 백오프 초깃값 10초](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/pkg/kubelet/kubelet.go#L180-L181)와 [상한 300초](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/pkg/kubelet/apis/config/v1beta1/defaults.go#L44-L45)
+- [client-go 소스: `Backoff.Next`의 두 배 계산](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/staging/src/k8s.io/client-go/util/flowcontrol/backoff.go#L96-L131)과 [2 x 상한 뒤 만료](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/staging/src/k8s.io/client-go/util/flowcontrol/backoff.go#L181-L187)
 - [gRPC Health Checking Protocol](https://grpc.io/docs/guides/health-checking/)
 - [pid_namespaces(7): init 프로세스와 신호](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)
