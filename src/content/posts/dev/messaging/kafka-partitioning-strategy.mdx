@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-09-09T00:00:00.000Z
+modDatetime: 2026-12-10T05:42:17.000Z
 title: Kafka 파티셔닝 전략과 순서 보장
 slug: kafka-partitioning-strategy
 featured: false
@@ -164,16 +165,17 @@ partition_key = user_id
 파티션 수 = 12
 컨슈머 수 = 4
 
-초기 상태 (균등 할당):
+초기 상태 (균등 할당, 컨슈머당 3개):
 Consumer 1: Partition 0, 4, 8
 Consumer 2: Partition 1, 5, 9
 Consumer 3: Partition 2, 6, 10
 Consumer 4: Partition 3, 7, 11
 
-컨슈머 1이 죽으면 Rebalancing 발생:
-Consumer 2: Partition 1, 5, 9, 0, 4 <- 재할당 (짧은 stop)
-Consumer 3: Partition 2, 6, 10, ...
-Consumer 4: Partition 3, 7, 11, ...
+컨슈머 1이 죽으면 Rebalancing 발생 (12 / 3 = 컨슈머당 4개):
+Consumer 2: Partition 1, 5, 9, 0  <- 0 재할당 (짧은 stop)
+Consumer 3: Partition 2, 6, 10, 4 <- 4 재할당
+Consumer 4: Partition 3, 7, 11, 8 <- 8 재할당
+(기존 할당을 유지하는 Sticky 계열 기준. 전략에 따라 재배치 범위는 달라진다)
 
 Rebalancing 시간: 컨슈머 수 × 파티션 당 처리 지연
 -> 파티션이 많을수록 rebalancing 오래 걸림
@@ -387,22 +389,28 @@ Partition 0:
 ### Rebalancing 발생 시나리오
 
 ```
-초기 상태 (3 컨슈머, 12 파티션):
+초기 상태 (3 컨슈머, 12 파티션, RangeAssignor):
 Consumer 1: [0,1,2,3]
 Consumer 2: [4,5,6,7]
 Consumer 3: [8,9,10,11]
 
 컨슈머 1 크래시 ↓ Rebalancing 시작
 
-문제: Eager Rebalancing
+문제: Eager Rebalancing (RangeAssignor)
+1단계: 살아 있는 컨슈머도 보유 파티션을 전부 반납(revoke)
+Consumer 2: []
+Consumer 3: []
+
+2단계: 남은 2개 컨슈머에 12개를 처음부터 다시 나눔 (12 / 2 = 6개씩)
 Consumer 1: 죽음
-Consumer 2: [0,1,2,3,4,5,6,7,8] <- 모든 파티션 재할당
-Consumer 3: [9,10,11]
+Consumer 2: [0,1,2,3,4,5]   <- 6,7을 잃고 0~3을 새로 받음
+Consumer 3: [6,7,8,9,10,11] <- 6,7을 새로 받음
 
 문제점:
-- 모든 컨슈머의 offset 초기화
-- Stop-the-world 처리 (2-3분)
-- 그동안 메시지 처리 중단
+- 죽은 컨슈머와 무관한 파티션(4~11)까지 전부 반납 후 재할당
+- 6,7처럼 살아 있는 컨슈머끼리 파티션이 옮겨감
+  -> 커밋되지 않은 처리분은 새 담당 컨슈머가 마지막 커밋 offset부터 다시 처리
+- 리밸런싱이 끝날 때까지 그룹 전체 메시지 처리 중단 (Stop-the-world)
 ```
 
 ### Sticky Assignment
@@ -427,6 +435,8 @@ Consumer 3: [8,9,10,11] + [2,3]
 - 재시작 시간 짧음 (수 초)
 - Consumer 2,3의 offset 유지
 ```
+
+단, `StickyAssignor`도 프로토콜은 eager라서 리밸런싱 중에는 모든 파티션을 일단 반납했다가 대부분 같은 컨슈머가 다시 받는다. 옮겨갈 파티션만 반납하고 나머지는 계속 처리하게 하려면 cooperative(incremental) 프로토콜을 쓰는 `CooperativeStickyAssignor`를 사용한다.
 
 설정:
 
@@ -488,16 +498,21 @@ Consumer 1: [0,1,2,3]
 Consumer 2: [4,5,6,7]
 Consumer 3: [8,9,10,11]
 
-컨슈머 1 추가 ↓
+컨슈머 4 추가 ↓ (12 / 4 = 컨슈머당 3개)
 
 Range (기존):
-모두 재할당됨 (불리)
+Consumer 1: [0,1,2]
+Consumer 2: [3,4,5]
+Consumer 3: [6,7,8]
+Consumer 4: [9,10,11]
+-> 6개 파티션(3,6,7,9,10,11)의 담당 컨슈머가 바뀜 (불리)
 
 Sticky:
-Consumer 1: [0,1,2,3]
+Consumer 1: [0,1,2]
 Consumer 2: [4,5,6]
-Consumer 3: [7,8,9]
-Consumer 4: [10,11]
+Consumer 3: [8,9,10]
+Consumer 4: [3,7,11] <- 기존 컨슈머가 1개씩만 넘김
+-> 3개 파티션만 이동
 
 특징:
 - 기존 할당 최대한 유지

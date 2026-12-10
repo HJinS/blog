@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-09-09T00:00:00.000Z
+modDatetime: 2026-12-10T05:42:17.000Z
 title: 캐시 무효화와 Cache Stampede 문제
 slug: cache-invalidation-stampede
 featured: false
@@ -242,11 +243,13 @@ public class CachedDataService {
 TTL: 60초
 
 T0:50  요청이 들어옴
-       TTL 남은 시간: 10초
+       TTL 남은 시간: 10초 (재계산 시간 δ = 5초, β = 1)
        
-       재계산 확률 = (1 - exp(-decay_param × remaining_time))
-                   = 1 - exp(-0.1 × 10)
-                   = ~63% 확률로 재계산
+       재계산 확률 = exp(-remaining_time / (δ × β))
+                   = exp(-10 / 5)
+                   = ~13.5% 확률로 재계산
+       
+       (이 요청이 아니어도 초당 수십 개 요청 중 하나는 곧 당첨된다)
        
        ✓ 재계산 시작
        
@@ -256,28 +259,40 @@ T0:51  TTL 정확히 60초가 되기 전에 이미 갱신됨
 
 ### 수식
 
+이 방식은 Vattani 등의 논문(Optimal Probabilistic Cache Stampede Prevention, VLDB 2015)이 제안한 **XFetch** 알고리즘이다. 요청마다 아래 조건이 참이면 만료 전에 미리 재계산한다.
+
 $$
-P_{\text{recalc}} = 1 - e^{-\lambda \cdot t_{\text{remaining}}}
+\text{now} - \delta \cdot \beta \cdot \ln(\text{rand}()) \ge \text{expiry}
 $$
 
-$\lambda$는 decay_rate이고 보통 0.1을 쓴다. $t_{\text{remaining}}$은 남은 TTL이다. 값을 넣어 보면 다음과 같다.
+$\delta$는 값을 재계산하는 데 걸리는 시간, $\beta$는 조기 갱신 강도(기본 1, 클수록 더 일찍 갱신)다. $\text{rand}()$는 $(0, 1]$ 구간의 균등 난수라 $\ln(\text{rand}()) \le 0$이고, $-\ln(\text{rand}())$는 평균 1인 지수분포를 따른다. 남은 시간 $t_{\text{remaining}} = \text{expiry} - \text{now}$로 옮겨 쓰면 조건은 $-\ln(\text{rand}()) \ge t_{\text{remaining}} / (\delta\beta)$가 되고, 요청 한 번이 재계산을 일으킬 확률은 다음과 같다.
 
-| 남은 시간 | 재계산 확률 |
+$$
+P_{\text{recalc}} = e^{-t_{\text{remaining}} / (\delta \cdot \beta)}
+$$
+
+남은 시간이 0이면 확률이 1이고, 남은 시간이 길수록 지수적으로 0에 가까워진다. $\delta = 5$초, $\beta = 1$로 값을 넣어 보면 다음과 같다.
+
+| 남은 시간 | 재계산 확률 (요청 1회당) |
 |---|---|
-| 60초 | $1 - e^{-6} \approx 0.0025$ (0.25%) |
-| 50초 | $1 - e^{-5} \approx 0.0067$ (0.67%) |
-| 30초 | $1 - e^{-3} \approx 0.0498$ (5%) |
-| 10초 | $1 - e^{-1} \approx 0.6321$ (63%), 높음 |
-| 1초 | $1 - e^{-0.1} \approx 0.0952$ (9.5%) |
+| 60초 | $e^{-12} \approx 0.0000061$ (0.0006%) |
+| 30초 | $e^{-6} \approx 0.0025$ (0.25%) |
+| 10초 | $e^{-2} \approx 0.1353$ (13.5%) |
+| 5초 | $e^{-1} \approx 0.3679$ (36.8%) |
+| 1초 | $e^{-0.2} \approx 0.8187$ (81.9%) |
+| 0초 | $e^{0} = 1$ (100%) |
 
-**직관:** TTL이 10초 이하로 남으면 갱신할 확률이 크게 증가한다.
+**직관:** 만료가 멀 때는 거의 갱신하지 않다가, 남은 시간이 재계산 시간 $\delta\beta$ 근처로 줄어들면 확률이 급격히 커진다. 확률은 요청 1회 기준이라, 초당 요청이 많을수록 만료 전에 누군가 먼저 갱신할 가능성이 높아진다. 만료 순간 모든 요청이 한꺼번에 DB로 몰리는 대신, 재계산이 만료 전 구간에 흩어져 일어난다.
+
+> 참고로 아래 5절의 "Xfetch 패턴"은 남은 TTL이 고정 비율 이하일 때 백그라운드 갱신을 거는 방식으로, 이 절에서 다룬 논문의 XFetch(확률적 조기 갱신)와는 다른 방식이다.
 
 ### 구현
 
 ```java
 public class ProbabilisticCacheService {
     
-    private static final double DECAY_RATE = 0.1;
+    private static final double DELTA_SECONDS = 5.0;  // δ: 재계산 소요 시간 (실측값 사용 권장)
+    private static final double BETA = 1.0;           // β: 클수록 더 일찍 갱신
     
     public String getUserName(Long userId) {
         String cacheKey = "user:" + userId;
@@ -295,9 +310,12 @@ public class ProbabilisticCacheService {
             return cached;  // TTL 없음 (만료 안 됨)
         }
         
-        // 3. 확률적 갱신 판단
-        double recalculateProbability = 1 - Math.exp(-DECAY_RATE * ttl);
-        if (Math.random() < recalculateProbability) {
+        // 3. 확률적 갱신 판단 (XFetch: now - δ·β·ln(rand) >= expiry)
+        //    남은 시간(ttl) 기준으로 쓰면 -δ·β·ln(rand) >= ttl
+        //    확률로는 P = exp(-ttl / (δ·β)), 만료가 가까울수록 커짐
+        double rand = 1.0 - Math.random();  // (0, 1] 구간, ln(0) 방지
+        boolean shouldRecalculate = -DELTA_SECONDS * BETA * Math.log(rand) >= ttl;
+        if (shouldRecalculate) {
             // 백그라운드 갱신 시작 (비동기)
             executorService.submit(() -> {
                 String newValue = db.getUserName(userId);
@@ -326,7 +344,7 @@ public class ProbabilisticCacheService {
 
 **단점:**
 - 오래된 데이터를 계속 반환할 수 있음 (약간의 staleness 용인)
-- 갱신 확률 튜닝 필요 (decay_rate 설정)
+- 갱신 확률 튜닝 필요 (δ, β 설정)
 - 매 요청마다 확률 계산 (CPU 오버헤드 미미)
 
 ---
