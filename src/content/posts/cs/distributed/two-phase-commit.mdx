@@ -12,6 +12,8 @@ description: 여러 DB에 걸친 작업을 모두 반영하거나 모두 취소�
 order: 6
 ---
 
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+
 ## 개요
 
 [앞 글](/posts/cs/distributed/raft-consensus/)에서는 여러 노드가 하나의 값에 합의하는 방법을 봤다. 이번 글은 그 합의 문제의 사촌인 분산 원자적 커밋(atomic commit)을 다룬다. 여러 DB에 걸친 작업을 "전부 반영되거나 전부 취소되게" 만드는 문제다.
@@ -51,23 +53,27 @@ A은행 DB에 있는 계좌에서 10,000원을 빼서 B은행 DB에 있는 계�
 - **결정**: 코디네이터는 전원이 `YES`면 `COMMIT`, 한 명이라도 `NO`거나 응답이 없으면(타임아웃) `ABORT`로 정한다. 그리고 이 결정을 자기 로그에 먼저 기록한다. 이 순간이 커밋 포인트(commit point)다.
 - **2단계, commit 또는 abort**: 코디네이터가 결정을 전송한다. 참여자는 결정을 로그에 기록하고 락을 풀고 `ACK`를 보낸다.
 
-```mermaid
-sequenceDiagram
-    participant C as 코디네이터
-    participant A as 참여자 A
-    participant B as 참여자 B
-    C->>A: PREPARE
-    C->>B: PREPARE
-    Note over A,B: PREPARED 로그 기록 + 락 유지
-    A-->>C: YES
-    B-->>C: YES
-    Note over C: COMMIT 결정을 로그에 기록 (커밋 포인트)
-    C->>A: COMMIT
-    C->>B: COMMIT
-    Note over A,B: 결정 기록 + 락 해제
-    A-->>C: ACK
-    B-->>C: ACK
-```
+<SequenceTimeline
+  label="2단계 커밋의 정상 흐름"
+  participants={[
+    { id: "C", label: "코디네이터" },
+    { id: "A", label: "참여자 A" },
+    { id: "B", label: "참여자 B" },
+  ]}
+  items={[
+    { from: "C", to: "A", text: "PREPARE" },
+    { from: "C", to: "B", text: "PREPARE" },
+    { note: "PREPARED 로그 기록 + 락 유지", over: ["A", "B"] },
+    { from: "A", to: "C", text: "YES", reply: true },
+    { from: "B", to: "C", text: "YES", reply: true },
+    { note: "COMMIT 결정을 로그에 기록 (커밋 포인트)", over: "C" },
+    { from: "C", to: "A", text: "COMMIT", tone: "accent" },
+    { from: "C", to: "B", text: "COMMIT", tone: "accent" },
+    { note: "결정 기록 + 락 해제", over: ["A", "B"] },
+    { from: "A", to: "C", text: "ACK", reply: true },
+    { from: "B", to: "C", text: "ACK", reply: true },
+  ]}
+/>
 
 이체 예시에 시각을 붙여 보자. 이 숫자는 설명을 위한 가정이다.
 

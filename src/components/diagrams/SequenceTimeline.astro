@@ -1,0 +1,259 @@
+---
+/**
+ * Static sequence diagram (no client JS). Participants are columns with
+ * dashed lifelines; each item is a row, either a numbered message arrow or a
+ * note over one or two participants. Positions are CSS percentages of the
+ * column count, so it scales with the column and scrolls in its box when the
+ * screen is narrower than the minimum column width. See NOTE.md for usage.
+ */
+import {
+  resolveSequence,
+  type SequenceItem,
+  type SequenceParticipant,
+} from "./sequenceModel";
+
+type Props = {
+  participants: readonly SequenceParticipant[];
+  items: readonly SequenceItem[];
+  /** Short text under the diagram. */
+  caption?: string;
+  /** Accessible name of the diagram when there is no caption. */
+  label?: string;
+};
+
+const { participants, items, caption, label } = Astro.props;
+const { rows } = resolveSequence(participants, items);
+---
+
+<figure
+  class="sequence not-prose border-border bg-background text-foreground my-8 overflow-x-auto rounded-xl border p-3 sm:p-5"
+  data-diagram="sequence"
+  data-pagefind-ignore
+  aria-label={caption ? undefined : label}
+  style={`--cols: ${participants.length}`}
+>
+  <div class="board">
+    <ul class="heads m-0 grid list-none gap-2 p-0" aria-label="참여자">
+      {
+        participants.map(participant => (
+          <li class="border-border bg-muted/40 rounded-lg border px-2 py-2 text-center">
+            <span class="block text-sm leading-snug font-semibold break-keep">
+              {participant.label}
+            </span>
+            {participant.detail && (
+              <span class="text-muted-foreground block text-xs break-keep">
+                {participant.detail}
+              </span>
+            )}
+          </li>
+        ))
+      }
+    </ul>
+    <ol class="rows m-0 list-none p-0">
+      {
+        participants.map((_, column) => (
+          <span
+            class="lifeline"
+            style={`--col: ${column}`}
+            aria-hidden="true"
+          />
+        ))
+      }
+      {
+        rows.map(row =>
+          row.kind === "note" ? (
+            <li
+              class="row"
+              style={`--start: ${row.start}; --span: ${row.span}`}
+              data-tone={row.tone}
+            >
+              <p class="note m-0 rounded-md border px-2 py-1.5 text-center text-xs leading-snug break-keep">
+                <span class="sr-only">메모: </span>
+                {row.text}
+              </p>
+            </li>
+          ) : (
+            <li
+              class="row"
+              style={`--start: ${row.start}; --span: ${row.span}`}
+              data-direction={row.direction}
+              data-reply={row.reply ? "" : undefined}
+              data-tone={row.tone}
+            >
+              <p class="message m-0 text-xs leading-snug break-keep">
+                <span class="label">
+                  <span class="number" aria-hidden="true">
+                    {row.number}
+                  </span>
+                  <span class="sr-only">
+                    {row.number}. {row.fromLabel}
+                    {row.direction === "self"
+                      ? " 자체 처리"
+                      : ` → ${row.toLabel}`}
+                    {row.reply ? " 응답" : ""}:
+                  </span>
+                  {row.text}
+                </span>
+              </p>
+              <span class="arrow" aria-hidden="true" />
+            </li>
+          )
+        )
+      }
+    </ol>
+  </div>
+  {
+    caption && (
+      <figcaption class="text-muted-foreground mt-3 text-center text-xs">
+        {caption}
+      </figcaption>
+    )
+  }
+</figure>
+
+<style>
+  /* Each column is at least this wide; narrower screens scroll the box. */
+  .board {
+    min-width: calc(var(--cols) * 6.5rem);
+  }
+
+  .heads {
+    grid-template-columns: repeat(var(--cols), minmax(0, 1fr));
+  }
+
+  .rows {
+    position: relative;
+    padding-block: 0.5rem 0.75rem;
+  }
+
+  /* Dashed lifeline down the middle of each column. */
+  .lifeline {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: calc((var(--col) + 0.5) / var(--cols) * 100%);
+    border-left: 1px dashed var(--muted-foreground);
+    opacity: 0.45;
+  }
+
+  .row {
+    position: relative;
+    padding-block: 0.4rem;
+    --arrow: var(--muted-foreground);
+  }
+
+  .row[data-tone="accent"] {
+    --arrow: var(--accent);
+  }
+
+  .row[data-tone="danger"] {
+    --arrow: rgb(239 68 68);
+  }
+
+  /* Label and arrow span from the left lifeline to the right one. */
+  .message,
+  .arrow {
+    position: relative;
+    margin-left: calc((var(--start) + 0.5) / var(--cols) * 100%);
+    width: calc(var(--span) / var(--cols) * 100%);
+  }
+
+  .message {
+    padding-inline: 0.5rem;
+    padding-bottom: 0.2rem;
+    text-align: center;
+  }
+
+  /* Covers a lifeline the label happens to sit on. */
+  .label {
+    padding-inline: 0.25rem;
+    background: var(--background);
+    box-decoration-break: clone;
+  }
+
+  .number {
+    display: inline-grid;
+    place-items: center;
+    min-width: 1.1rem;
+    height: 1.1rem;
+    margin-right: 0.3rem;
+    border-radius: 9999px;
+    background: var(--muted);
+    color: var(--muted-foreground);
+    font-size: 0.65rem;
+    font-weight: 700;
+    vertical-align: 0.05em;
+  }
+
+  .arrow {
+    display: block;
+    height: 0;
+    border-top: 1.5px solid var(--arrow);
+  }
+
+  .row[data-reply] .arrow {
+    border-top-style: dashed;
+  }
+
+  .arrow::after {
+    position: absolute;
+    top: -5px;
+    border-block: 4.25px solid transparent;
+    content: "";
+  }
+
+  .row[data-direction="right"] .arrow::after {
+    right: 0;
+    border-left: 7px solid var(--arrow);
+  }
+
+  .row[data-direction="left"] .arrow::after {
+    left: 0;
+    border-right: 7px solid var(--arrow);
+  }
+
+  /* A self message loops out to the right of its lifeline. */
+  .row[data-direction="self"] .message {
+    width: calc(1 / var(--cols) * 100% - 0.5rem);
+    margin-left: calc((var(--start) + 0.5) / var(--cols) * 100% + 1.75rem);
+    padding-inline: 0;
+    text-align: left;
+  }
+
+  .row[data-direction="self"] .arrow {
+    position: absolute;
+    top: 50%;
+    width: 1.25rem;
+    height: 1rem;
+    margin-top: -0.5rem;
+    border: 1.5px solid var(--arrow);
+    border-left: 0;
+    border-radius: 0 0.5rem 0.5rem 0;
+  }
+
+  .row[data-direction="self"] .arrow::after {
+    top: auto;
+    bottom: -5px;
+    left: 0;
+    border-right: 7px solid var(--arrow);
+  }
+
+  /* Notes cover their columns, slightly inset from the column edges. */
+  .note {
+    position: relative;
+    margin-left: calc(var(--start) / var(--cols) * 100% + 0.25rem);
+    width: calc((var(--span) + 1) / var(--cols) * 100% - 0.5rem);
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--background));
+    background: color-mix(in srgb, var(--accent) 12%, var(--background));
+  }
+
+  .row[data-tone="danger"] .note {
+    border-color: rgb(239 68 68 / 0.6);
+    background: color-mix(in srgb, rgb(239 68 68) 12%, var(--background));
+  }
+
+  .row[data-tone="default"] .note {
+    border-color: var(--border);
+    background: color-mix(in srgb, var(--muted) 40%, var(--background));
+  }
+</style>

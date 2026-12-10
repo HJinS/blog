@@ -131,23 +131,9 @@ const rssHref = getAssetPath("rss.xml");
       import "@/scripts/theme";
     </script>
 
-    <!-- Mermaid diagram support -->
-    <script
-      defer
-      src="https://cdn.jsdelivr.net/npm/mermaid@10.6.1/dist/mermaid.min.js"
-    ></script>
+    <!-- Mermaid diagrams: loads mermaid only on pages that have one -->
     <script>
-      declare const mermaid: any;
-
-      function initMermaid() {
-        if (typeof mermaid !== "undefined") {
-          mermaid.initialize({ startOnLoad: true, securityLevel: "loose" });
-          mermaid.contentLoaded();
-        }
-      }
-
-      document.addEventListener("DOMContentLoaded", initMermaid);
-      document.addEventListener("astro:after-swap", initMermaid);
+      import "@/scripts/mermaid";
     </script>
   </body>
 </html>
