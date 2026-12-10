@@ -62,10 +62,7 @@ const pageDesc = info?.description ?? `${t.pages.categoryDesc} "${name}".`;
 
   <Breadcrumb />
 
-  <Main
-    pageTitle={heading}
-    {pageDesc}
-  >
+  <Main pageTitle={heading} {pageDesc}>
     <ul>
       {page.data.map(data => <Card {...data} />)}
     </ul>

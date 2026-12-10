@@ -53,10 +53,7 @@ const pageDesc = info?.description ?? `${t.pages.categoryDesc} "${group}".`;
 
   <Breadcrumb />
 
-  <Main
-    pageTitle={heading}
-    {pageDesc}
-  >
+  <Main pageTitle={heading} {pageDesc}>
     {
       subs.length > 0 && (
         <ul class="mb-6 flex flex-wrap gap-x-6 gap-y-3">

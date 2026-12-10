@@ -18,7 +18,10 @@ export type CategoryGroup = {
  * - Posts without a folder have no category and are skipped
  */
 export function getCategoryTree(posts: CollectionEntry<"posts">[]) {
-  const groups = new Map<string, { count: number; subs: Map<string, number> }>();
+  const groups = new Map<
+    string,
+    { count: number; subs: Map<string, number> }
+  >();
 
   for (const post of posts.filter(postFilter)) {
     const [group, sub] = getPostCategoryPath(post.filePath);
