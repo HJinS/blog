@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:24:00.000Z
-modDatetime: 2026-12-10T07:45:00.000Z
+modDatetime: 2026-12-10T08:17:00.000Z
 title: requests와 limits, QoS 클래스, cgroup
 featured: false
 draft: false
@@ -134,6 +134,8 @@ $$
 
 노드 메모리 8GiB에서 requests 64Mi인 컨테이너는 $1000 - 1000 \times 64 / 8192 \approx 993$이다. requests가 클수록 숫자가 작아져 덜 먼저 죽는다. `system-node-critical` 우선순위 Pod의 컨테이너는 클래스와 무관하게 -997이다(공식 문서 기준). 원문 기준으로 kubelet 같은 노드 데몬은 -999이고, Pod의 sandbox(pause) 컨테이너는 -998이다.
 
+하한은 문서와 코드가 다르다. 공식 문서의 수식은 2에서 자르지만 kubelet 코드(`pkg/kubelet/qos/policy.go`)는 `1000 + guaranteedOOMScoreAdj`, 즉 3보다 작은 값을 3으로 올리므로, requests가 노드 메모리에 가까운 Burstable 컨테이너도 실제 값은 3까지만 내려간다.
+
 아래 계산기는 컨테이너별 requests와 limits를 넣으면 2절의 QoS 판정 규칙, 이 절의 cgroup 값과 oom_score_adj를 한 번에 보여 준다. 1절의 예시와 8절의 조합을 버튼으로 불러올 수 있고, init 컨테이너를 추가하거나 값을 지워 클래스가 바뀌는 지점을 확인할 수 있다.
 
 <QosCalculator client:visible initialPreset="article" />
@@ -245,6 +247,7 @@ requests와 limits는 한 번 적으면 네 군데에서 서로 다른 일을 �
 - [Pod Quality of Service Classes - Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/)
 - [Resource Management for Pods and Containers - Kubernetes](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
 - [Node-pressure Eviction - Kubernetes](https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/)
+- [pkg/kubelet/qos/policy.go - kubernetes/kubernetes](https://github.com/kubernetes/kubernetes/blob/f646fd34502055a5d62af1253e05547239c9a274/pkg/kubelet/qos/policy.go#L103-L107)
 - [New Conversion from cgroup v1 CPU Shares to v2 CPU Weight - Kubernetes Blog](https://kubernetes.io/blog/2026/01/30/new-cgroup-v1-to-v2-cpu-conversion-formula/)
 - [Resize CPU and Memory Resources assigned to Containers - Kubernetes](https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/)
 - [The Shift to cgroup v2 in Kubernetes: What You Need to Know - Kubernetes Blog](https://kubernetes.io/blog/2026/10/06/kubernetes-cgroups-v2-shift/)

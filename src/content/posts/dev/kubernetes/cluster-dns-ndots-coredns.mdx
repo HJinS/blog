@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:31:00.000Z
-modDatetime: 2026-12-10T07:45:00.000Z
+modDatetime: 2026-12-10T08:17:00.000Z
 title: "클러스터 DNS, ndots:5와 CoreDNS가 만드는 쿼리 증폭"
 featured: false
 draft: false
@@ -77,12 +77,20 @@ flowchart TD
   N[이름 입력] --> E{끝에 점이 있는가}
   E -->|예| ABS[이름 그대로 질의]
   E -->|아니오| D{점 개수가 ndots 이상인가}
-  D -->|예| ABS
+  D -->|예| FIRST[이름 그대로 먼저 질의]
   D -->|아니오| S[search 접미사를 하나씩 붙여 질의]
   S --> R{답이 왔는가}
   R -->|예| DONE[해석 완료]
   R -->|모두 NXDOMAIN| ABS
+  FIRST --> R2{답이 왔는가}
+  R2 -->|예| DONE
+  R2 -->|NXDOMAIN, glibc| S2[search 접미사를 이어서 질의]
+  R2 -->|NXDOMAIN, musl| FAIL[해석 실패]
+  S2 -->|답이 오면| DONE
+  S2 -->|모두 NXDOMAIN| FAIL
 ```
+
+점이 `ndots`개 이상이라 이름 그대로 먼저 질의했는데 NXDOMAIN이 오면 그다음은 C 라이브러리마다 다르다. glibc는 search 목록을 이어서 시도하고, Alpine 이미지가 쓰는 musl은 더 시도하지 않고 바로 실패를 돌려준다(끝에 점이 있는 이름은 둘 다 search 목록을 쓰지 않는다).
 
 ndots가 5인 이유는 Service의 완전한 이름 때문이다. `svc.ns.svc.cluster.local`은 점이 4개다. 점이 4개 이하인 이름이 모두 search 목록을 먼저 거치게 하려면 기준이 5여야 한다. 그래서 `web`, `web.ns`, `web.ns.svc` 같은 단축형이 모두 동작한다.
 
@@ -227,4 +235,6 @@ DNS와 같은 conntrack 경로 위에서 동작하는 로드 밸런서의 차이
 - [CoreDNS kubernetes plugin](https://coredns.io/plugins/kubernetes/)
 - [CoreDNS autopath plugin](https://coredns.io/plugins/autopath/)
 - [resolv.conf(5) man page](https://man7.org/linux/man-pages/man5/resolv.conf.5.html)
+- [glibc resolv/res_query.c (`__res_context_search`)](https://sourceware.org/git/?p=glibc.git;a=blob;f=resolv/res_query.c)
+- [musl src/network/lookup_name.c (`name_from_dns_search`)](https://git.musl-libc.org/cgit/musl/tree/src/network/lookup_name.c)
 - [OpenAI, 2024-12-11 incident postmortem](https://status.openai.com/incidents/ctrsv3lwd797)
