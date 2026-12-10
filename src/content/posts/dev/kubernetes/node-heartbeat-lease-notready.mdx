@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:25:00.000Z
-modDatetime: 2026-12-10T09:53:00.000Z
+modDatetime: 2026-12-10T10:32:00.000Z
 title: "노드 하트비트(Lease)와 NotReady 판정"
 featured: false
 draft: false
@@ -10,7 +10,7 @@ tags:
   - lease
   - node
   - failure-detection
-description: kubelet이 Lease를 10초마다 갱신하고 컨트롤러가 그 끊김을 보고 노드를 Unknown, taint, Pod 삭제 순으로 처리하는 과정과, 기본값으로 약 6분이 걸리는 이유를 정리한다.
+description: kubelet이 Lease를 기본 10초(유효 기간 40초의 1/4)마다 갱신하고 컨트롤러가 그 끊김을 보고 노드를 Unknown, taint, Pod 삭제 순으로 처리하는 과정과, 기본값으로 약 6분이 걸리는 이유를 정리한다.
 order: 19
 ---
 
@@ -71,9 +71,11 @@ kubelet 설정 기준으로 기본값은 다음과 같다.
 | 항목 | 기본값 | 의미 |
 |---|---|---|
 | nodeLeaseDurationSeconds | 40 | Lease에 적는 유효 기간 |
-| Lease 갱신 주기 | 10초 | kubelet 설정 문서 기준 고정 주기 |
+| Lease 갱신 주기 | 10초 | nodeLeaseDurationSeconds의 0.25배. 기본값 40초라서 10초 |
 | nodeStatusUpdateFrequency | 10초 | 노드 상태를 계산하는 주기 |
 | nodeStatusReportFrequency | 5분 | 상태가 안 바뀌어도 Node status를 보고하는 최대 간격 |
+
+Lease 갱신 주기는 따로 정하는 설정이 없다. kubelet 설정 문서는 "10초마다 갱신한다"고만 적지만, kubelet 소스는 `nodeLeaseDurationSeconds`에 0.25를 곱해 갱신 주기를 정한다([상수](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/pkg/kubelet/kubelet.go#L244-L245), [계산](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/pkg/kubelet/kubelet.go#L1223-L1231)). 기본값 40초에서 10초가 나오고, `nodeLeaseDurationSeconds`를 바꾸면 갱신 주기도 함께 바뀐다.
 
 아래 명령으로 평상시 하트비트를 눈으로 볼 수 있다.
 
@@ -262,7 +264,7 @@ flowchart TD
 
 ## 결론
 
-노드 장애 처리는 세 단계로 분리돼 있다. 첫째 kubelet이 Lease를 10초마다 갱신하고, 둘째 컨트롤러가 50초 동안 갱신이 없으면 Unknown과 taint로 판정하며, 셋째 taint eviction 컨트롤러가 기본 300초 뒤에 Pod를 삭제한다. 기본값으로 대체 Pod까지 약 6분이 걸리는 것은 이 두 대기 시간의 합이다.
+노드 장애 처리는 세 단계로 분리돼 있다. 첫째 kubelet이 Lease를 기본 10초(유효 기간의 1/4)마다 갱신하고, 둘째 컨트롤러가 50초 동안 갱신이 없으면 Unknown과 taint로 판정하며, 셋째 taint eviction 컨트롤러가 기본 300초 뒤에 Pod를 삭제한다. 기본값으로 대체 Pod까지 약 6분이 걸리는 것은 이 두 대기 시간의 합이다.
 
 설계 원칙은 세 가지로 요약된다. 하트비트는 작은 Lease로, 상세 상태는 변화가 있을 때만 보내 etcd 부담을 줄였다. 판정은 추정이므로 오탐 비용이 큰 곳에서는 대기 시간(grace period, tolerationSeconds)을 길게 둔다. 판정이 흔들릴 때를 대비해 존 단위 속도 제한과 StatefulSet의 보수적 대체가 안전장치로 붙어 있다.
 
@@ -276,5 +278,6 @@ flowchart TD
 - [Taints and Tolerations](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/)
 - [kube-controller-manager reference](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/)
 - [Kubelet Configuration (v1beta1)](https://kubernetes.io/docs/reference/config-api/kubelet-config.v1beta1/)
+- [kubelet 소스: Lease 갱신 주기 = nodeLeaseDurationSeconds x 0.25](https://github.com/kubernetes/kubernetes/blob/b63bb470f728d1215ebf2aa9c11c91ca3cdcd210/pkg/kubelet/kubelet.go#L1223-L1231)
 - [Node Shutdown Handling](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/)
 - [KEP-589: Efficient Node Heartbeat](https://www.kubernetes.dev/resources/keps/589/)
