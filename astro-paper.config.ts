@@ -7,7 +7,6 @@ export default defineAstroPaperConfig({
     description: "잊지 않기 위한 메모장",
     author: "진수",
     profile: "https://www.linkedin.com/in/hjins",
-    ogImage: "default-og.jpg",
     lang: "ko",
     timezone: "Asia/Seoul",
     dir: "ltr",
