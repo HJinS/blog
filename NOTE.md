@@ -103,8 +103,8 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 ```
 
 - 컴포넌트 안에서는 `h2`~`h6`, `pre`, `img` 태그를 피합니다. 글 페이지 스크립트가 본문 전체의 제목에 `#` 링크를, `pre`에 복사 버튼을, 이미지에 확대 기능을 붙이기 때문입니다.
-- 예시: `src/content/posts/cs/algorithm/lru-cache-visualizer.mdx` (`draft: true`)
-- `draft: true` 글은 dev 서버(`pnpm dev`)에서만 보이고 빌드에서는 빠집니다. 예: `http://localhost:4321/posts/cs/algorithm/lru-cache-visualizer/`
+- 예시 컴포넌트: `src/components/interactive/lru/LruCacheVisualizer.tsx` (위 코드처럼 쓰며, `initialCapacity`는 1~6)
+- `draft: true` 글은 dev 서버(`pnpm dev`)에서만 보이고 빌드에서는 빠집니다. 발행 전에 `http://localhost:4321/posts/<대분류>/<소분류>/<파일명>/`으로 열어 위젯을 확인할 수 있습니다.
 
 ---
 
