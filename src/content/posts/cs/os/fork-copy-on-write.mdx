@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-04T05:44:00.000Z
-modDatetime: 2026-11-29T12:45:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: fork()와 Copy-on-Write - Redis BGSAVE 중 메모리가 늘어나는 이유
 featured: false
 draft: false
@@ -13,6 +13,8 @@ tags:
 description: fork()가 페이지 테이블만 복사하고 쓰기 시점에 페이지를 복사하는 Copy-on-Write 원리를 따라가며, Redis BGSAVE 중 메모리가 숫자로 얼마나 늘어나는지 계산한다.
 order: 10
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 
 ## 개요
 
@@ -207,17 +209,35 @@ BGSAVE 때 응답이 느려지고 메모리가 급증한다면, 원인은 fork �
 
 **COW 폴트의 마지막 분기.** 3절의 5단계에는 빠진 분기가 하나 있다. 2단계에서 COW 페이지임을 확인한 뒤, 3단계(새 페이지 할당과 복사)로 가기 전에 커널은 그 물리 페이지의 참조 카운트를 본다. 예를 들어 자식이 이미 종료해서 참조가 하나만 남았다면 복사할 이유가 없으므로, 새 페이지를 만들지 않고 쓰기 권한만 되돌린다. 복사한 경우에는 원본 B의 참조 카운트를 하나 줄인다.
 
-```mermaid
-flowchart TD
-  W[쓰기 시도: PTE가 읽기 전용] --> F[보호 폴트, 커널 진입]
-  F --> C{COW 페이지인가}
-  C -- 아니오 --> S[SIGSEGV]
-  C -- 예 --> R{참조 카운트가 1인가}
-  R -- 예 --> A[쓰기 권한만 복구, 복사 없음]
-  R -- 아니오 --> B[새 페이지 할당, 내용 복사, PTE 교체, 원본 참조 감소]
-  A --> E[쓰기 명령 재실행]
-  B --> E
-```
+<FlowSteps
+  label="COW 페이지에 쓸 때 커널이 하는 일"
+  steps={[
+    { title: "쓰기 시도: PTE가 읽기 전용" },
+    { title: "보호 폴트, 커널 진입" },
+    {
+      title: "COW 페이지인가",
+      branches: [
+        { label: "아니오", result: "SIGSEGV", tone: "danger" },
+        { label: "예" },
+      ],
+    },
+    { title: "참조 카운트가 1인가", kind: "decision" },
+    {
+      split: [
+        { label: "예", steps: [{ title: "쓰기 권한만 복구, 복사 없음" }] },
+        {
+          label: "아니오",
+          steps: [
+            {
+              title: "새 페이지 할당, 내용 복사, PTE 교체, 원본 참조 감소",
+            },
+          ],
+        },
+      ],
+    },
+    { title: "쓰기 명령 재실행", tone: "accent" },
+  ]}
+/>
 
 **exec와 vfork.** 자식이 `exec()`하면 주소 공간을 통째로 버리므로 공유하던 페이지는 복사 없이 참조만 풀린다. fork+exec에서 COW가 거의 공짜인 이유다. 다만 PTE 복사 자체는 이미 치른 뒤다.
 

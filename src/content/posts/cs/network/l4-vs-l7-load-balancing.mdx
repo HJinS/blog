@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:32:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "L4 vs L7 로드 밸런싱: 장수명 연결과 부하 불균형"
 featured: false
 draft: false
@@ -12,6 +13,9 @@ tags:
 description: 연결 단위로 분산하는 L4와 요청 단위로 분산하는 L7의 차이를 HTTP/2 장수명 연결이 만드는 부하 쏠림과 해결책으로 정리한다.
 order: 11
 ---
+
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 
 ## 개요
 
@@ -85,13 +89,24 @@ L7, the same traffic split per request
 
 연결 수가 같아도 연결 하나가 나르는 일의 양이 다르면 불균형은 그대로 남는다. 클라이언트 Pod가 하나뿐이라면 서버 Pod 하나만 일하고 나머지는 논다.
 
-```mermaid
-flowchart LR
-  C[client HTTP2 connection 1개] --> L4[L4 DNAT and conntrack]
-  L4 -->|모든 stream| A[Pod A 100%]
-  L4 -.->|0%| B[Pod B]
-  L4 -.->|0%| D[Pod C]
-```
+<FlowSteps
+  label="HTTP/2 연결 하나가 Pod 하나에 고정되는 모습"
+  steps={[
+    { title: "클라이언트", detail: "HTTP/2 연결 1개" },
+    { title: "L4", detail: "DNAT와 conntrack" },
+    {
+      split: [
+        {
+          label: "모든 stream",
+          tone: "accent",
+          steps: [{ title: "Pod A", detail: "100%", tone: "accent" }],
+        },
+        { label: "0%", steps: [{ title: "Pod B", tone: "muted" }] },
+        { label: "0%", steps: [{ title: "Pod C", tone: "muted" }] },
+      ],
+    },
+  ]}
+/>
 
 ## 4. 스케일 아웃과 배포가 만드는 쏠림
 
@@ -133,17 +148,21 @@ L7을 두지 않고도 장수명 연결 문제를 줄일 수 있다.
 
 둘째는 서버가 연결 수명을 제한하는 방법이다. gRPC 서버의 MAX_CONNECTION_AGE(기본값은 무한, 즉 꺼져 있음)를 설정하면 연결이 일정 시간 살았을 때 HTTP/2 GOAWAY 프레임을 보내고, 클라이언트는 새 연결을 열어 L4가 다시 고를 기회를 만든다.
 
-```mermaid
-sequenceDiagram
-  participant C as Client
-  participant S as Server Pod
-  C->>S: stream 1..N 진행 중
-  Note over S: MAX_CONNECTION_AGE 도달
-  S->>C: GOAWAY (last stream id)
-  Note over C: 새 stream은 새 연결로
-  S-->>C: 진행 중 stream은 끝까지 응답
-  C->>S: 새 연결 SYN (L4가 다시 선택)
-```
+<SequenceTimeline
+  label="MAX_CONNECTION_AGE와 GOAWAY로 연결을 바꾸는 흐름"
+  participants={[
+    { id: "C", label: "클라이언트" },
+    { id: "S", label: "서버 Pod" },
+  ]}
+  items={[
+    { from: "C", to: "S", text: "stream 1..N 진행 중" },
+    { note: "MAX_CONNECTION_AGE 도달", over: "S" },
+    { from: "S", to: "C", text: "GOAWAY (last stream id)", tone: "accent" },
+    { note: "새 stream은 새 연결로", over: "C" },
+    { from: "S", to: "C", text: "진행 중 stream은 끝까지 응답", reply: true },
+    { from: "C", to: "S", text: "새 연결 SYN (L4가 다시 선택)" },
+  ]}
+/>
 
 GOAWAY는 RFC 9113에서 연결을 정상 종료하기 위한 프레임으로 정의된다. 보내는 쪽은 처리할 마지막 stream ID(last stream identifier)를 함께 알리고, 받는 쪽은 그 연결에 새 stream을 열 수 없다. 그 ID 이하의 stream은 끝까지 처리되고, 그보다 큰 ID의 stream은 처리되지 않았음이 보장되므로 새 연결에서 안전하게 재시도할 수 있다.
 

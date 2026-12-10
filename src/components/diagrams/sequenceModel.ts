@@ -1,8 +1,9 @@
 /**
  * Data model for <SequenceTimeline>: participants are columns and each item
  * is a row, either a message between two columns or a note over a range of
- * columns. Positions are column indexes; the component turns them into
- * percentages, so no layout runs in the browser.
+ * columns. A frame (alt, opt, loop, par) boxes a few rows into labelled
+ * sections, like mermaid's alt/else. Positions are column indexes; the
+ * component turns them into percentages, so no layout runs in the browser.
  */
 
 export type SequenceTone = "default" | "accent" | "danger";
@@ -30,7 +31,18 @@ export type SequenceNote = Readonly<{
   tone?: SequenceTone;
 }>;
 
-export type SequenceItem = SequenceMessage | SequenceNote;
+export type SequenceFrameKind = "alt" | "opt" | "loop" | "par";
+
+export type SequenceFrame = Readonly<{
+  frame: SequenceFrameKind;
+  /** alt: one section per case; opt, loop: one section with the condition. */
+  sections: readonly Readonly<{
+    label: string;
+    items: readonly (SequenceMessage | SequenceNote)[];
+  }>[];
+}>;
+
+export type SequenceItem = SequenceMessage | SequenceNote | SequenceFrame;
 
 export type ResolvedMessage = Readonly<{
   kind: "message";
@@ -43,6 +55,11 @@ export type ResolvedMessage = Readonly<{
   /** Number of column gaps the arrow crosses; 0 for a self message. */
   span: number;
   direction: "right" | "left" | "self";
+  /**
+   * Side a self message loops out to: left on the last of several columns,
+   * where the right side has no room inside the box.
+   */
+  loopSide: "right" | "left";
   reply: boolean;
   tone: SequenceTone;
 }>;
@@ -55,13 +72,37 @@ export type ResolvedNote = Readonly<{
   tone: SequenceTone;
 }>;
 
+export type ResolvedRow = ResolvedMessage | ResolvedNote;
+
+export type ResolvedFrame = Readonly<{
+  kind: "frame";
+  frame: SequenceFrameKind;
+  /** Korean name of the frame kind, shown on the box. */
+  title: string;
+  sections: readonly Readonly<{
+    label: string;
+    rows: readonly ResolvedRow[];
+  }>[];
+}>;
+
 export type ResolvedSequence = Readonly<{
   participants: readonly SequenceParticipant[];
-  rows: readonly (ResolvedMessage | ResolvedNote)[];
+  rows: readonly (ResolvedRow | ResolvedFrame)[];
 }>;
+
+const FRAME_TITLE: Record<SequenceFrameKind, string> = {
+  alt: "조건 분기",
+  opt: "선택",
+  loop: "반복",
+  par: "병렬",
+};
 
 function isNote(item: SequenceItem): item is SequenceNote {
   return "note" in item;
+}
+
+function isFrame(item: SequenceItem): item is SequenceFrame {
+  return "frame" in item;
 }
 
 function columnIndex(columns: Map<string, number>, id: string): number {
@@ -111,16 +152,18 @@ function resolveMessage(
     start: Math.min(from, to),
     span: Math.abs(to - from),
     direction,
+    loopSide:
+      direction === "self" && from > 0 && from === participants.length - 1
+        ? "left"
+        : "right",
     reply: message.reply ?? false,
     tone: message.tone ?? "default",
   };
 }
 
-/** Maps participant ids to columns and numbers the messages in order. */
-export function resolveSequence(
-  participants: readonly SequenceParticipant[],
-  items: readonly SequenceItem[]
-): ResolvedSequence {
+function indexColumns(
+  participants: readonly SequenceParticipant[]
+): Map<string, number> {
   if (participants.length === 0) {
     throw new Error("SequenceTimeline: participants must not be empty");
   }
@@ -133,12 +176,53 @@ export function resolveSequence(
     }
     columns.set(participant.id, index);
   });
+  return columns;
+}
 
+type RowResolver = (item: SequenceMessage | SequenceNote) => ResolvedRow;
+
+function resolveFrame(
+  frame: SequenceFrame,
+  resolveRow: RowResolver
+): ResolvedFrame {
+  if (frame.sections.length === 0) {
+    throw new Error(
+      `SequenceTimeline: ${frame.frame} frame needs at least one section`
+    );
+  }
+  return {
+    kind: "frame",
+    frame: frame.frame,
+    title: FRAME_TITLE[frame.frame],
+    sections: frame.sections.map(section => {
+      if (section.items.length === 0) {
+        throw new Error(
+          `SequenceTimeline: frame section "${section.label}" is empty`
+        );
+      }
+      return { label: section.label, rows: section.items.map(resolveRow) };
+    }),
+  };
+}
+
+/** Maps participant ids to columns and numbers the messages in order. */
+export function resolveSequence(
+  participants: readonly SequenceParticipant[],
+  items: readonly SequenceItem[]
+): ResolvedSequence {
+  const columns = indexColumns(participants);
+  // Messages are numbered in reading order, inside frames too.
   let messageCount = 0;
-  const rows = items.map(item => {
+  const resolveRow: RowResolver = item => {
+    if (isFrame(item)) {
+      throw new Error("SequenceTimeline: frames cannot be nested");
+    }
     if (isNote(item)) return resolveNote(item, columns);
     messageCount += 1;
     return resolveMessage(item, messageCount, columns, participants);
-  });
+  };
+  const rows = items.map(item =>
+    isFrame(item) ? resolveFrame(item, resolveRow) : resolveRow(item)
+  );
   return { participants, rows };
 }

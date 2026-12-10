@@ -1,0 +1,36 @@
+---
+/**
+ * Static structure diagram (no client JS): boxes, framed groups and rows of
+ * boxes stacked top to bottom, with labelled arrows between neighbours. Rows
+ * wrap on narrow screens. See NOTE.md for usage.
+ */
+import { resolveBlocks, type BlockItem } from "./blockModel";
+import BlockList from "./BlockList.astro";
+
+type Props = {
+  items: readonly BlockItem[];
+  /** Short text under the diagram. */
+  caption?: string;
+  /** Accessible name of the diagram when there is no caption. */
+  label?: string;
+};
+
+const { items, caption, label } = Astro.props;
+const resolved = resolveBlocks(items);
+---
+
+<figure
+  class="blocks not-prose border-border bg-background text-foreground my-8 rounded-xl border p-3 sm:p-5"
+  data-diagram="block"
+  data-pagefind-ignore
+  aria-label={caption ? undefined : label}
+>
+  <BlockList items={resolved} />
+  {
+    caption && (
+      <figcaption class="text-muted-foreground mt-3 text-center text-xs">
+        {caption}
+      </figcaption>
+    )
+  }
+</figure>

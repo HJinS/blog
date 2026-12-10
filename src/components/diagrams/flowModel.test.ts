@@ -1,5 +1,17 @@
 import { describe, expect, test } from "vitest";
-import { resolveFlow, type FlowStep } from "./flowModel";
+import {
+  resolveFlow,
+  type FlowItem,
+  type FlowStep,
+  type ResolvedStep,
+} from "./flowModel";
+
+/** Steps only, for tests of flows without splits. */
+function stepsOf(items: readonly FlowItem[]): ResolvedStep[] {
+  return resolveFlow(items).filter(
+    (item): item is ResolvedStep => item.kind !== "split"
+  );
+}
 
 const tokenCheck: FlowStep[] = [
   { id: "request", title: "요청 도착" },
@@ -19,7 +31,7 @@ const tokenCheck: FlowStep[] = [
 
 describe("resolveFlow", () => {
   test("numbers steps from 1 and keeps the order", () => {
-    const steps = resolveFlow(tokenCheck);
+    const steps = stepsOf(tokenCheck);
     expect(steps.map(s => s.number)).toEqual([1, 2, 3, 4]);
     expect(steps.map(s => s.title)).toEqual([
       "요청 도착",
@@ -29,14 +41,18 @@ describe("resolveFlow", () => {
     ]);
   });
 
-  test("treats a step with branches as a decision unless kind is given", () => {
-    const steps = resolveFlow([
+  test("treats a step with two or more branches as a decision", () => {
+    const steps = stepsOf([
       ...tokenCheck,
-      { title: "명시한 단계", kind: "step", branches: [{ label: "다음" }] },
+      { title: "명시한 판단", kind: "decision" },
+      { title: "선에 라벨만", branches: [{ label: "다음" }] },
+      { title: "되돌아감", branches: [{ label: "다시", goto: "request" }] },
     ]);
     expect(steps.map(s => s.kind)).toEqual([
       "step",
       "decision",
+      "decision",
+      "step",
       "decision",
       "step",
       "step",
@@ -44,13 +60,13 @@ describe("resolveFlow", () => {
   });
 
   test("puts the continuing branch label on the connector", () => {
-    const [, check] = resolveFlow(tokenCheck);
+    const [, check] = stepsOf(tokenCheck);
     expect(check.continues).toBe(true);
     expect(check.continueLabel).toBe("통과");
   });
 
   test("turns other branches into exits with a result or a step number", () => {
-    const [, check, again] = resolveFlow(tokenCheck);
+    const [, check, again] = stepsOf(tokenCheck);
     expect(check.exits).toEqual([
       { label: "실패", tone: "danger", result: "401" },
     ]);
@@ -64,7 +80,7 @@ describe("resolveFlow", () => {
   });
 
   test("does not continue past the last step or when every branch leaves", () => {
-    const steps = resolveFlow([
+    const steps = stepsOf([
       {
         title: "결과",
         branches: [
@@ -116,5 +132,104 @@ describe("resolveFlow", () => {
         },
       ])
     ).toThrow("both goto and result");
+  });
+});
+
+describe("resolveFlow with splits and inputs", () => {
+  const cow: FlowItem[] = [
+    { title: "쓰기 시도" },
+    { title: "참조 카운트가 1인가", kind: "decision" },
+    {
+      split: [
+        { label: "예", steps: [{ title: "쓰기 권한만 복구" }] },
+        {
+          label: "아니오",
+          tone: "accent",
+          steps: [
+            { title: "새 페이지 할당" },
+            { title: "PTE 교체", via: "복사 후", tone: "accent" },
+          ],
+        },
+      ],
+    },
+    { title: "쓰기 명령 재실행" },
+  ];
+
+  test("numbers steps only and resolves lanes in order", () => {
+    const items = resolveFlow(cow);
+    expect(items.map(item => item.kind)).toEqual([
+      "step",
+      "decision",
+      "split",
+      "step",
+    ]);
+    expect(
+      items.map(item => (item.kind === "split" ? null : item.number))
+    ).toEqual([1, 2, null, 3]);
+    const split = items[2];
+    if (split.kind !== "split") throw new Error("expected a split");
+    expect(split.lanes).toEqual([
+      {
+        label: "예",
+        tone: "default",
+        steps: [{ title: "쓰기 권한만 복구", tone: "default" }],
+      },
+      {
+        label: "아니오",
+        tone: "accent",
+        steps: [
+          { title: "새 페이지 할당", tone: "default" },
+          { title: "PTE 교체", via: "복사 후", tone: "accent" },
+        ],
+      },
+    ]);
+  });
+
+  test("joins the lanes when a step follows the split", () => {
+    const items = resolveFlow(cow);
+    expect(items[1]).toMatchObject({ continues: true });
+    expect(items[2]).toMatchObject({ incoming: true, merges: true });
+  });
+
+  test("lets lanes end on their own when the split is last or first", () => {
+    const [split] = resolveFlow([
+      {
+        split: [{ steps: [{ title: "해시" }] }, { steps: [{ title: "MAC" }] }],
+      },
+    ]);
+    expect(split).toMatchObject({ incoming: false, merges: false });
+  });
+
+  test("starts a split without a line when the step before ends", () => {
+    const items = resolveFlow([
+      { title: "끝", branches: [{ label: "x", result: "r" }] },
+      { split: [{ steps: [{ title: "a" }] }, { steps: [{ title: "b" }] }] },
+    ]);
+    expect(items[1]).toMatchObject({ incoming: false });
+  });
+
+  test("keeps side inputs of a step", () => {
+    const [step, plain] = resolveFlow([
+      { title: "안쪽 해시", inputs: ["K′ ⊕ ipad", "메시지 m"] },
+      { title: "tag" },
+    ]);
+    expect(step).toMatchObject({ inputs: ["K′ ⊕ ipad", "메시지 m"] });
+    expect(plain).toMatchObject({ inputs: [] });
+  });
+
+  test("rejects a split with fewer than two lanes or an empty lane", () => {
+    expect(() =>
+      resolveFlow([{ split: [{ steps: [{ title: "a" }] }] }])
+    ).toThrow("at least two lanes");
+    expect(() =>
+      resolveFlow([{ split: [{ steps: [{ title: "a" }] }, { steps: [] }] }])
+    ).toThrow("lane 2 has no steps");
+  });
+
+  test("rejects two splits in a row", () => {
+    const split: FlowItem = {
+      split: [{ steps: [{ title: "a" }] }, { steps: [{ title: "b" }] }],
+    };
+    expect(() => resolveFlow([split, split])).toThrow("two splits in a row");
   });
 });

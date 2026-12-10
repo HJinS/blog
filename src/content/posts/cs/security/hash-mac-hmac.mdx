@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:00:00.000Z
+modDatetime: 2026-12-10T10:47:00.000Z
 title: "해시와 MAC: 길이 확장 공격과 HMAC"
 featured: false
 draft: false
@@ -13,6 +14,9 @@ description: 해시에 비밀을 붙인 서명이 왜 길이 확장 공격에 �
 order: 1
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
+import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
+
 ## 개요
 
 웹훅 요청에 붙은 서명, AWS 같은 클라우드 API의 요청 서명, JWT의 HS256 서명은 모두 같은 질문에 답한다. "이 메시지를 비밀을 아는 쪽이 보냈고, 중간에 바뀌지 않았는가?" 이 글은 그 답인 **MAC**(Message Authentication Code, 메시지 인증 코드)을 해시와 비교하며 쌓아 올린다.
@@ -21,12 +25,28 @@ order: 1
 
 이 글은 보안 시리즈의 첫 글이다. 다음 글은 [대칭 암호의 운용 모드와 AEAD](/posts/cs/security/symmetric-cipher-modes-aead/)다. 쿠버네티스에서 같은 문제가 어떻게 나타나는지는 [ServiceAccount 토큰](/posts/dev/kubernetes/serviceaccount-projected-token/)에서 서명 방식을 대비해 볼 수 있다.
 
-```mermaid
-flowchart LR
-  H["해시: 키 없음, 누구나 계산"] --> I["무결성만 보장"]
-  M["MAC: 공유 비밀키 필요"] --> J["무결성 + 출처 인증"]
-  J --> R["재전송은 막지 못함"]
-```
+<FlowSteps
+  label="해시와 MAC이 보장하는 것"
+  steps={[
+    {
+      split: [
+        {
+          steps: [
+            { title: "해시", detail: "키 없음, 누구나 계산" },
+            { title: "무결성만 보장" },
+          ],
+        },
+        {
+          steps: [
+            { title: "MAC", detail: "공유 비밀키 필요" },
+            { title: "무결성 + 출처 인증", tone: "accent" },
+            { title: "재전송은 막지 못함", tone: "danger" },
+          ],
+        },
+      ],
+    },
+  ]}
+/>
 
 ## 1. 해시와 MAC은 무엇이 다른가
 
@@ -86,14 +106,14 @@ $$
 \text{HMAC}(K, m) = H\big((K' \oplus \text{opad}) \,\Vert\, H\big((K' \oplus \text{ipad}) \,\Vert\, m\big)\big)
 $$
 
-```mermaid
-flowchart LR
-  K1["K prime XOR ipad"] --> IN["안쪽 해시"]
-  MSG["메시지 m"] --> IN
-  IN --> OUT["바깥 해시"]
-  K2["K prime XOR opad"] --> OUT
-  OUT --> TAG["tag"]
-```
+<FlowSteps
+  label="HMAC의 두 번 해시 구조"
+  steps={[
+    { title: "안쪽 해시", inputs: ["K' ⊕ ipad", "메시지 m"] },
+    { title: "바깥 해시", inputs: ["K' ⊕ opad"] },
+    { title: "tag", tone: "accent" },
+  ]}
+/>
 
 공격자가 얻는 최종 태그는 바깥 해시의 출력이다. 바깥 해시의 입력은 안쪽 결과를 포함한 완결된 메시지이므로, 이 태그에서 이어 붙여 봐야 안쪽 메시지를 늘릴 방법이 없다. 안쪽 해시의 내부 상태는 한 번 더 감싸져서 밖으로 나오지 않는다.
 
@@ -133,16 +153,31 @@ HMAC을 써도 설계 실수로 뚫린다. 두 가지가 대표적이다.
 
 둘째, 재전송(replay)이다. MAC은 위조를 막을 뿐 "한 번만 사용"을 보장하지 않는다. 유효한 요청을 그대로 다시 보내면 서명도 그대로 유효하다.
 
-```mermaid
-sequenceDiagram
-  participant C as Client
-  participant S as Server
-  participant A as Attacker
-  C->>S: body, t=1000, sig=HMAC(K, 1000 and body)
-  S-->>C: 서명 OK, 시각 허용 오차 이내, 처리
-  A->>S: 같은 요청을 그대로 재전송
-  S-->>A: t가 너무 오래됨, 또는 nonce 중복, 거부
-```
+<SequenceTimeline
+  label="시각과 nonce로 재전송을 거부하는 흐름"
+  participants={[
+    { id: "C", label: "클라이언트" },
+    { id: "S", label: "서버" },
+    { id: "A", label: "공격자" },
+  ]}
+  items={[
+    { from: "C", to: "S", text: "body, t=1000, sig=HMAC(K, 1000과 body)" },
+    {
+      from: "S",
+      to: "C",
+      text: "서명 OK, 시각 허용 오차 이내, 처리",
+      reply: true,
+    },
+    { from: "A", to: "S", text: "같은 요청을 그대로 재전송", tone: "danger" },
+    {
+      from: "S",
+      to: "A",
+      text: "t가 너무 오래됨, 또는 nonce 중복, 거부",
+      reply: true,
+      tone: "accent",
+    },
+  ]}
+/>
 
 대책은 서명 대상에 타임스탬프나 nonce를 넣는 것이다. nonce(number used once)는 요청마다 한 번만 쓰는 임의 값이다. 서버는 허용 오차(예: 5분)를 넘긴 요청을 거부하고, 이벤트 ID나 nonce를 저장해 중복을 거부한다. 나아가 처리 자체를 멱등(idempotent, 같은 요청을 여러 번 처리해도 결과가 한 번 처리한 것과 같음)하게 설계하면, 재전송이 통과하더라도 주문이 두 번 처리되는 일을 막을 수 있다.
 

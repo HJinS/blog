@@ -14,6 +14,7 @@ description: 서버 수가 바뀔 때 키 이동을 줄이는 일관된 해싱�
 order: 9
 ---
 
+import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 import HashRingVisualizer from "@/components/interactive/hash-ring/HashRingVisualizer";
 
 ## 개요
@@ -133,13 +134,16 @@ int32_t JumpConsistentHash(uint64_t key, int32_t num_buckets) {
 
 버킷이 N개에서 N+1개로 늘 때 각 키는 확률 $\frac{1}{N+1}$로 새 버킷으로만 이동하고 기존 버킷끼리는 바뀌지 않는다. 그래서 이동량이 이상적이다.
 
-```mermaid
-flowchart LR
-    A[key] --> B[jump key, N]
-    B --> C[bucket 0 to N-1]
-    C --> D[서버 이름 목록의 인덱스로 사용]
-    D --> E[번호 끝에서만 늘리고 줄인다]
-```
+<FlowSteps
+  label="jump consistent hash로 서버 고르기"
+  steps={[
+    { title: "key" },
+    { title: "jump(key, N)" },
+    { title: "bucket 0 ~ N-1" },
+    { title: "서버 이름 목록의 인덱스로 사용" },
+    { title: "번호 끝에서만 늘리고 줄인다", tone: "accent" },
+  ]}
+/>
 
 한계도 같은 초록에 적혀 있다. 버킷이 순차 번호여야 한다. 그래서 중간의 서버를 임의로 빼는 모델이 아니라 번호 끝에서 늘리고 줄이는 모델이고, 논문은 분산 웹 캐싱보다 데이터 저장에 더 적합하다고 밝힌다. 노드 장애로 중간 서버가 사라지는 캐시 환경에는 맞지 않는다.
 
@@ -177,14 +181,25 @@ Maglev가 해시만 믿지 않고 연결 추적(connection tracking)을 함께 �
 
 핵심 아이디어는 한 문장이다. 담당 서버가 이미 상한이면 해시 순서상 다음 서버로 넘긴다.
 
-```mermaid
-flowchart TD
-    A[요청 키 해시] --> B[담당 서버 선택]
-    B --> C{현재 부하가 상한 미만인가}
-    C -->|예| D[그 서버로 전달]
-    C -->|아니오| E[ring에서 다음 서버로 이동]
-    E --> C
-```
+<FlowSteps
+  label="부하 상한이 있는 consistent hashing"
+  steps={[
+    { title: "요청 키 해시" },
+    { title: "담당 서버 선택" },
+    {
+      id: "check",
+      title: "현재 부하가 상한 미만인가",
+      branches: [
+        { label: "예", result: "그 서버로 전달", tone: "accent" },
+        { label: "아니오" },
+      ],
+    },
+    {
+      title: "ring에서 다음 서버로 이동",
+      branches: [{ label: "", goto: "check" }],
+    },
+  ]}
+/>
 
 예를 들어 서버 4대와 동시 요청 100개, $\varepsilon = 0.25$이면 상한은 $\lceil 1.25 \times 100 / 4 \rceil = 32$다. 서버 하나가 32개를 채우면 그 서버를 담당으로 하는 새 요청은 다음 서버로 흘러간다. 대가로 서버나 클라이언트가 추가·삭제될 때 이동하는 요소의 기대값이 $\varepsilon \le 1$에서 $O(1/\varepsilon^2)$배로 늘어난다고 논문 초록은 밝힌다. $\varepsilon$이 작을수록 균형은 좋아지고 이동은 늘어난다.
 
