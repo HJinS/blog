@@ -1,0 +1,140 @@
+---
+/**
+ * Static state diagram (no client JS). Each state is a card listing the
+ * transitions that leave it: to another state, back to itself or to the end.
+ * Start states carry a start marker. Cards sit side by side and wrap on
+ * narrow screens. See NOTE.md for usage.
+ */
+import {
+  resolveStates,
+  type StateNode,
+  type StateTone,
+  type StateTransition,
+} from "./stateModel";
+
+type Props = {
+  states: readonly StateNode[];
+  transitions: readonly StateTransition[];
+  /** Short text under the diagram. */
+  caption?: string;
+  /** Accessible name of the diagram when there is no caption. */
+  label?: string;
+};
+
+const { states, transitions, caption, label } = Astro.props;
+const resolved = resolveStates(states, transitions);
+
+const CARD_TONE: Record<StateTone, string> = {
+  default: "border-border bg-muted/40",
+  accent: "border-accent/60 bg-accent/10",
+  danger: "border-red-500/60 bg-red-500/10",
+  muted: "border-border border-dashed",
+};
+const TARGET_CHIP = "border-border bg-background text-foreground";
+---
+
+<figure
+  class="states not-prose border-border bg-background text-foreground my-8 rounded-xl border p-3 sm:p-5"
+  data-diagram="state"
+  data-pagefind-ignore
+  aria-label={caption ? undefined : label}
+>
+  <ul class="cards m-0 grid list-none gap-3 p-0">
+    {
+      resolved.map(state => (
+        <li
+          class={`flex flex-col gap-2 rounded-lg border px-3 py-2.5 ${CARD_TONE[state.tone]}`}
+        >
+          {state.starts.map(start => (
+            <p class="text-muted-foreground m-0 flex items-center gap-1.5 text-xs">
+              <span class="start-dot" aria-hidden="true" />
+              <span class="break-keep">
+                시작 상태{start ? `: ${start}` : ""}
+              </span>
+            </p>
+          ))}
+          <p class="m-0 leading-snug">
+            <span class="font-code text-sm font-semibold break-all">
+              {state.label}
+            </span>
+            {state.detail && (
+              <span class="text-muted-foreground ml-1.5 text-xs break-keep">
+                {state.detail}
+              </span>
+            )}
+          </p>
+          {state.outgoing.length > 0 && (
+            <ul class="border-border m-0 flex list-none flex-col gap-1.5 border-t p-0 pt-2">
+              {state.outgoing.map(out => (
+                <li class="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xs">
+                  <span
+                    class="text-muted-foreground shrink-0"
+                    aria-hidden="true"
+                  >
+                    {out.kind === "self" ? "↻" : "→"}
+                  </span>
+                  <span class="sr-only">
+                    {out.kind === "self" ? "그대로 유지" : "전이"}:
+                  </span>
+                  {out.kind === "end" ? (
+                    <span class="border-border text-muted-foreground inline-flex items-center gap-1 rounded border px-1.5 py-0.5">
+                      <span class="end-dot" aria-hidden="true" />
+                      종료
+                    </span>
+                  ) : (
+                    <span
+                      class={`font-code rounded border px-1.5 py-0.5 font-semibold ${TARGET_CHIP}`}
+                    >
+                      {out.target}
+                    </span>
+                  )}
+                  {out.label && (
+                    <span class="text-muted-foreground min-w-0 leading-snug break-keep">
+                      {out.label}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </li>
+      ))
+    }
+  </ul>
+  {
+    caption && (
+      <figcaption class="text-muted-foreground mt-3 text-center text-xs">
+        {caption}
+      </figcaption>
+    )
+  }
+</figure>
+
+<style>
+  .cards {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  }
+
+  .start-dot {
+    display: inline-block;
+    flex-shrink: 0;
+    width: 0.6rem;
+    height: 0.6rem;
+    border-radius: 9999px;
+    background: var(--foreground);
+  }
+
+  /* End marker: a ring around a dot, as in UML. */
+  .end-dot {
+    display: inline-block;
+    flex-shrink: 0;
+    width: 0.45rem;
+    height: 0.45rem;
+    margin-inline: 2px;
+    border-radius: 9999px;
+    background: var(--muted-foreground);
+    box-shadow:
+      0 0 0 2px var(--background),
+      0 0 0 3px var(--muted-foreground);
+  }
+</style>

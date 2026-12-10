@@ -34,7 +34,21 @@ describe("resolveSequence", () => {
     const { rows } = resolveSequence(participants, [
       { from: "A", to: "A", text: "로그 기록" },
     ]);
-    expect(rows[0]).toMatchObject({ direction: "self", start: 1, span: 0 });
+    expect(rows[0]).toMatchObject({
+      direction: "self",
+      start: 1,
+      span: 0,
+      loopSide: "right",
+    });
+  });
+
+  test("loops a self message on the last column out to the left", () => {
+    const { rows } = resolveSequence(participants, [
+      { from: "B", to: "B", text: "적용" },
+      { from: "C", to: "B", text: "요청" },
+    ]);
+    expect(rows[0]).toMatchObject({ direction: "self", loopSide: "left" });
+    expect(rows[1]).toMatchObject({ loopSide: "right" });
   });
 
   test("numbers messages only, skipping notes", () => {
@@ -92,5 +106,82 @@ describe("resolveSequence", () => {
         []
       )
     ).toThrow('duplicate participant id "A"');
+  });
+
+  test("resolves a frame's sections and keeps numbering across them", () => {
+    const { rows } = resolveSequence(participants, [
+      { from: "C", to: "A", text: "요청" },
+      {
+        frame: "alt",
+        sections: [
+          {
+            label: "태그 일치",
+            items: [{ from: "A", to: "A", text: "복호화" }],
+          },
+          {
+            label: "태그 불일치",
+            items: [
+              { note: "평문 없음", over: "A" },
+              { from: "A", to: "C", text: "실패", reply: true },
+            ],
+          },
+        ],
+      },
+      { from: "C", to: "B", text: "다음" },
+    ]);
+    expect(rows.map(row => row.kind)).toEqual(["message", "frame", "message"]);
+    const frame = rows[1];
+    if (frame.kind !== "frame") throw new Error("expected a frame");
+    expect(frame.frame).toBe("alt");
+    expect(frame.title).toBe("조건 분기");
+    expect(frame.sections.map(section => section.label)).toEqual([
+      "태그 일치",
+      "태그 불일치",
+    ]);
+    expect(frame.sections[0].rows[0]).toMatchObject({ number: 2 });
+    expect(frame.sections[1].rows[1]).toMatchObject({ number: 3 });
+    expect(rows[2]).toMatchObject({ number: 4 });
+  });
+
+  test("names each frame kind in Korean", () => {
+    const titles = (["alt", "opt", "loop", "par"] as const).map(frame => {
+      const { rows } = resolveSequence(participants, [
+        {
+          frame,
+          sections: [{ label: "x", items: [{ note: "n", over: "A" }] }],
+        },
+      ]);
+      return rows[0].kind === "frame" ? rows[0].title : "";
+    });
+    expect(titles).toEqual(["조건 분기", "선택", "반복", "병렬"]);
+  });
+
+  test("rejects an empty frame, an empty section and nested frames", () => {
+    expect(() =>
+      resolveSequence(participants, [{ frame: "alt", sections: [] }])
+    ).toThrow("at least one section");
+    expect(() =>
+      resolveSequence(participants, [
+        { frame: "opt", sections: [{ label: "x", items: [] }] },
+      ])
+    ).toThrow('section "x" is empty');
+    expect(() =>
+      resolveSequence(participants, [
+        {
+          frame: "loop",
+          sections: [
+            {
+              label: "x",
+              items: [
+                {
+                  frame: "opt",
+                  sections: [{ label: "y", items: [{ note: "n", over: "A" }] }],
+                } as never,
+              ],
+            },
+          ],
+        },
+      ])
+    ).toThrow("cannot be nested");
   });
 });
