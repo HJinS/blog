@@ -1,7 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:35:00.000Z
-modDatetime: 2026-12-10T08:52:00.000Z
+modDatetime: 2026-12-10T09:15:00.000Z
 title: HPA 알고리즘, 비율 공식과 tolerance와 안정화 윈도우
 featured: false
 draft: false
@@ -106,6 +106,8 @@ $$
 
 숫자로 따라가 보자. 파드 4개의 평균 CPU Utilization이 90%이고 목표가 50%라면 비율은 1.8이다. 4 x 1.8 = 7.2이므로 올림해서 8개가 목표다. 반대로 비율이 0.5라면 절반으로 줄인다. 메트릭이 여러 개면 각각 계산한 값 중 최댓값을 쓴다.
 
+공식의 `currentReplicas`는 소스에서 `spec.replicas`가 아니라 메트릭이 있는 Ready 파드 수(`readyPodCount`)다. 컨트롤러는 `ceil(비율 x readyPodCount)`로 계산하고, 5절처럼 메트릭 없는 파드나 준비 안 된 파드를 보정했을 때는 보정에 넣은 파드 수를 곱한다. 그래서 Pending이거나 아직 준비 안 된 파드가 있으면 곱하는 수가 replicas보다 작을 수 있다.
+
 ```mermaid
 flowchart TD
   A[메트릭 조회] --> B[삭제 중, Failed 파드 제외]
@@ -178,7 +180,7 @@ behavior:
 | 메트릭이 없는 파드 | 따로 빼 두었다가 비율 보정에 사용 |
 | 아직 Ready가 아닌 파드 | 따로 빼 두었다가 비율 보정에 사용 |
 
-그다음 단계가 핵심이다. 메트릭이 빠진 파드가 있으면 평균을 보수적으로 다시 계산한다. 스케일 다운 판단에서는 그 파드가 목표의 100%를 쓴다고, 스케일 업 판단에서는 0%를 쓴다고 가정한다. 준비 안 된 파드가 있고 원래 스케일 업이었다면 그 파드는 0%로 본다. 이렇게 다시 계산한 비율이 방향이 뒤집히거나 tolerance 안에 들어오면 아무 것도 하지 않는다.
+그다음 단계가 핵심이다. 메트릭이 빠진 파드가 있으면 평균을 보수적으로 다시 계산한다. 공식 문서는 스케일 다운 판단에서는 그 파드가 목표의 100%를 쓴다고 설명하지만, 소스 기준으로 CPU, 메모리 같은 Resource 메트릭에서는 그 파드가 requests의 100%를 쓴다고 가정한다(목표가 100%를 넘으면 목표값). 목표가 50%라면 목표의 두 배를 쓴다고 보는 셈이라, 문서 설명보다 더 보수적으로 줄인다. 문서 표현처럼 정확히 목표값으로 채우는 쪽은 Pods 메트릭 같은 평균값 경로다. 스케일 업 판단에서는 소스도 문서와 같이 0%를 쓴다고 가정한다. 준비 안 된 파드가 있고 원래 스케일 업이었다면 그 파드는 0%로 본다. 이렇게 다시 계산한 비율이 방향이 뒤집히거나 tolerance 안에 들어오면 아무 것도 하지 않는다.
 
 ```
 scale up from 1 pod (200% each, target 50%)
@@ -288,3 +290,5 @@ HPA는 현재 값과 목표 값의 비율을 현재 replicas에 곱해 올림하
 - [HPA Walkthrough - Kubernetes](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/)
 - [Resource metrics pipeline - Kubernetes](https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/)
 - [kube-controller-manager 플래그 - Kubernetes](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/)
+- [Kubernetes v1.37.4 소스, replica_calculator.go: Ready 파드 수를 곱하는 계산](https://github.com/kubernetes/kubernetes/blob/f1f5c455cad34a306c94bf844cc68f5feb1ee861/pkg/controller/podautoscaler/replica_calculator.go#L110-L118)
+- [Kubernetes v1.37.4 소스, replica_calculator.go: 메트릭 없는 파드와 준비 안 된 파드의 보정](https://github.com/kubernetes/kubernetes/blob/f1f5c455cad34a306c94bf844cc68f5feb1ee861/pkg/controller/podautoscaler/replica_calculator.go#L121-L157)
