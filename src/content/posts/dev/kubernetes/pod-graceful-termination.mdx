@@ -1,6 +1,7 @@
 ---
 author: 허진수
 pubDatetime: 2026-11-29T12:17:00.000Z
+modDatetime: 2026-12-10T09:53:00.000Z
 title: "Pod graceful termination, 엔드포인트 제거와 SIGTERM은 병렬이다"
 featured: false
 draft: false
@@ -12,6 +13,8 @@ tags:
 description: Pod 삭제 때 트래픽을 끊는 경로와 프로세스를 끄는 경로가 서로 기다리지 않고 병렬로 도는 이유와, preStop과 grace period로 502를 막는 방법을 정리한다.
 order: 12
 ---
+
+import TerminationTimeline from "@/components/interactive/timeline/graceful-termination/TerminationTimeline";
 
 ## 개요
 
@@ -101,6 +104,10 @@ time   endpoint view                               app log
 엔드포인트 조건은 삭제 직후 바뀌고, 앱은 preStop이 끝난 뒤에야 SIGTERM을 받는다. 삭제 시간이 약 14초인 것은 preStop 8초, 앱 정리 5초에 busybox `sh`가 진행 중인 `sleep 1`을 마친 뒤에야 trap을 실행하는 최대 1초가 더해진 결과다. 그런데 엔드포인트 조건이 바뀌었다고 해서 kube-proxy와 LB가 이미 반영한 것은 아니다. 그 사이에도 새 요청이 구 Pod로 들어올 수 있다.
 
 EndpointSlice의 조건 값도 정확히 이해해 두자. 공식 문서 기준으로 `terminating`은 Pod가 삭제 타임스탬프를 받을 때 켜진다. `ready`는 "serving이면서 terminating이 아님"의 축약이라 삭제 직후 false가 된다. `serving`은 Pod의 Ready 조건을 따르므로 readiness 프로브가 계속 성공하면 true로 남을 수 있다. 서비스 프록시는 보통 terminating 엔드포인트를 무시하지만, 사용 가능한 엔드포인트가 모두 terminating이면 serving인 것을 쓸 수도 있다. 롤링 업데이트에서 트래픽이 완전히 끊기지 않게 하려는 장치다.
+
+두 경로를 시간축에 나란히 놓아 보면 경주가 보인다. 아래 타임라인에서 preStop sleep, 앱의 drain 시간, grace period, kube-proxy와 Ingress/LB의 반영 지연을 바꾸면 요청이 실패하는 구간(빗금)과 SIGKILL 여부가 바뀐다. 예시 버튼은 이 글 3절, 5절, 6절의 설정이고, 화살표 키로 이벤트 시각을 하나씩 넘길 수 있다.
+
+<TerminationTimeline client:visible />
 
 ## 4. 해법의 중심은 preStop과 앱의 drain이다
 

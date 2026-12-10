@@ -108,6 +108,7 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
   - `src/components/interactive/page-replacement/PageReplacementVisualizer.tsx`: `initialAlgorithm`(`fifo`, `lru`, `clock`, `opt`), `initialFrames`(1~7), `initialCompare`(프레임 N개와 N+1개 비교), `initialReference`(공백 구분 참조열)를 받습니다. 사용 예: `page-replacement-algorithms.mdx`
   - `src/components/interactive/qos/QosCalculator.tsx`: `initialPreset`(`article`, `guaranteed`, `limits-only`, `no-cpu-limit`, `partial`, `besteffort`, `qosPresets.ts` 참고)을 받습니다. 사용 예: `requests-limits-qos-cgroup.mdx`
   - `src/components/interactive/dns-ndots/DnsNdotsCalculator.tsx`: `initialPreset`(`external`, `same-ns`, `other-ns`, `node-search`, `dnsPresets.ts` 참고)을 받습니다. 사용 예: `cluster-dns-ndots-coredns.mdx`
+  - `src/components/interactive/timeline/`: 시간축 타임라인. 여러 컴포넌트가 병렬로 움직이는 과정을 초 단위로 보여 줍니다. 아래 "타임라인에 시나리오 추가" 참고. 사용 예: `pod-graceful-termination.mdx`(`graceful-termination/TerminationTimeline`), `probes-startup-liveness-readiness.mdx`(`probes/ProbeTimeline`), `node-heartbeat-lease-notready.mdx`(`node-heartbeat/NodeHeartbeatTimeline`). 세 위젯 모두 `initialPreset`으로 첫 예시를 고를 수 있습니다.
   - `src/components/interactive/k8s-board/`: 쿠버네티스 클러스터 보드. 글마다 시나리오만 다르고 그리는 쪽은 같습니다. 아래 "클러스터 보드에 시나리오 추가" 참고. 사용 예: `deployment-rolling-update.mdx`(`rolling-update/RollingUpdateBoard`), `kube-scheduler-scheduling-cycle.mdx`(`scheduler/SchedulerBoard`, `initialPreset`: `article`, `lab`, `greedy`), `pdb-eviction-drain.mdx`(`pdb-drain/PdbDrainBoard`), `hpa-algorithm.mdx`(`hpa/HpaBoard`, `initialPreset`: `lab`, `ratio`, `tolerance`, `stabilize`)
 - 상태 계산은 UI와 분리된 순수 함수 모델(`*Model.ts`)에 두고, 옆에 `*.test.ts`로 vitest 단위 테스트를 둡니다. `pnpm test`로 실행합니다.
 - 단계 재생(처음/이전/자동 재생/다음/끝)은 `src/components/interactive/useStepPlayer.ts`, 카드 이동 애니메이션은 `useFlipAnimation.ts`를 함께 씁니다.
@@ -116,8 +117,16 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 
 1. `k8s-board/<시나리오>/`에 순수 함수 엔진을 만듭니다. 입력을 받아 `BoardScenario`(`boardModel.ts`), 곧 단계별 스냅샷 목록을 돌려줍니다. 스냅샷은 `Frame`(`label`, `summary`, `nodes`, `pods`, `facts`, `events`) 배열을 `buildScenario(frames)`에 넘겨 만들고, 이 함수가 이전 단계와 달라진 Pod를 표시합니다. 첫 프레임이 초기 상태입니다.
 2. Pod는 `PlacedPod`(`nodeName`이 `null`이면 노드 없음), 노드는 `NodeSpec`이나 Filter 필드(taint, label, cordon)를 더한 `ClusterNode`입니다. 배치가 필요하면 `scheduling.ts`의 `pickNode`(기본 스케줄러의 Filter와 LeastAllocated 점수)를 씁니다. `intOrPercent.ts`는 `25%`, `1` 같은 값의 파싱과 올림/내림을 맡습니다.
-3. 컨트롤 UI는 `controls.tsx`의 `WidgetFrame`, `ChoiceButtons`, `SelectField`, `TextField`, `CheckboxField`로 만들고, 엔진 결과를 `<ClusterBoard scenario={...} label="..." legend={...} />`에 넘깁니다. 보드는 그리기만 하며, 시나리오 객체가 바뀌면 처음 단계로 돌아갑니다.
+3. 컨트롤 UI는 `src/components/interactive/controls.tsx`(위젯 공통)의 `WidgetFrame`, `ChoiceButtons`, `SelectField`, `TextField`, `CheckboxField`로 만들고, 엔진 결과를 `<ClusterBoard scenario={...} label="..." legend={...} />`에 넘깁니다. 보드는 그리기만 하며, 시나리오 객체가 바뀌면 처음 단계로 돌아갑니다.
 4. 엔진 옆에 `*.test.ts`를 두고 글의 예시 값으로 테스트합니다. 노드 3~4개를 나란히 놓으므로 글에는 `postLayout: wide`를 씁니다.
+### 타임라인에 시나리오 추가
+
+1. `timeline/<시나리오>/`에 순수 함수 엔진을 만들어 `TimelineScenario`(`timelineModel.ts`)를 돌려줍니다. 엔진은 행(`Lane`: `label`, 상태 구간 `segments`, 순간 이벤트 `events`), 위험 구간(`dangers`), 결과 요약(`facts`), 가로 배율(`pixelsPerSecond`)을 `buildTimeline(...)`에 넘깁니다. 이 함수가 축 밖을 잘라 내고 커서가 멈출 시각(`stops`: 0, 모든 이벤트와 구간 경계, 끝)을 계산합니다.
+2. 상태 구간은 `segmentsFromChanges([{ time, label, tone }, ...], Infinity)`처럼 "이 시각부터 이 상태" 목록으로 만들거나, `statesAt(경계 시각들, t => 상태)`로 시각별 상태를 계산해 만듭니다. `tone`은 `neutral`, `active`, `ok`, `warn`, `error`이고 라이트·다크 색은 `TimelineViews.tsx`가 정합니다. 위험 구간은 `mergeIntervals`, `intersectIntervals`, `subtractIntervals`로 "트래픽이 가는 구간 - 응답하는 구간"처럼 계산하면 편합니다.
+3. 위젯은 `controls.tsx`로 입력을 받고 엔진 결과를 `<Timeline scenario={...} label="..." />`에 넘깁니다. 타임라인은 그리기만 하며, 시나리오가 바뀌어도 커서는 보던 시각 근처에 머뭅니다. 처음/이전/다음/끝/자동 재생, 화살표 키와 Home/End, 시간축 클릭으로 커서를 옮기고, 커서 시각의 행별 상태를 글로 보여 줍니다.
+4. 시간축이 본문 폭보다 길면 위젯 칸 안에서만 가로 스크롤되므로 `postLayout: wide`는 필요 없습니다. 쿠버네티스 공통 시간 가정(EndpointSlice, kube-proxy 반영 지연, Lease 주기 등)은 `timeline/k8sTiming.ts`에 모아 둡니다.
+5. 엔진 옆에 `*.test.ts`를 두고 글의 예시 값과 경계 사례를 테스트합니다.
+
 - `draft: true` 글은 dev 서버(`pnpm dev`)에서만 보이고 빌드에서는 빠집니다. 발행 전에 `http://localhost:4321/posts/<대분류>/<소분류>/<파일명>/`으로 열어 위젯을 확인할 수 있습니다.
 
 ---
