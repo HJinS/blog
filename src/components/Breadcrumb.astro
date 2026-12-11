@@ -89,9 +89,9 @@ if (breadcrumbList[0] === "categories" && breadcrumbList.length > 2) {
             >
               {navLabels[breadcrumb] ?? decodeSegment(breadcrumb)}
             </a>
-            <span aria-hidden="true" class="opacity-70">
-              &raquo;
-            </span>
+            {/* set:html keeps the separator on one line; Prettier would wrap
+                a text child here and the newlines would land in the HTML. */}
+            <span aria-hidden="true" class="opacity-70" set:html={"&raquo;"} />
           </li>
         )
       )
