@@ -32,3 +32,7 @@ public/pagefind
 .claude/
 # local plans
 .plans/
+
+# font tooling virtualenv (scripts/fonts/)
+.venv-fonts/
+__pycache__/

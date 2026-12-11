@@ -27,8 +27,8 @@ export const GET: APIRoute = async ({ props }) => {
     return new Response(null, { status: 404, statusText: "Not found" });
   }
 
-  const regularPath = path.resolve("./public/fonts/D2Coding-Regular.ttf");
-  const boldPath = path.resolve("./public/fonts/D2Coding-Bold.ttf");
+  const regularPath = path.resolve("./src/assets/fonts/D2Coding-Regular.ttf");
+  const boldPath = path.resolve("./src/assets/fonts/D2Coding-Bold.ttf");
 
   const [regularData, boldData] = await Promise.all([
     fs.promises.readFile(regularPath),

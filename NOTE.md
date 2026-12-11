@@ -252,3 +252,33 @@ import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
 pnpm run build
 pnpm test
 ```
+
+---
+
+## 9. 사이트 글꼴(D2Coding 웹 폰트) 다시 만들기
+
+사이트 글꼴은 D2Coding이지만, 원본 TTF(굵기당 4MB 이상)를 그대로 내려보내지 않습니다. Google Fonts처럼 `unicode-range`로 나눈 작은 WOFF2 조각 260개(Regular 130, Bold 130)를 쓰고, 브라우저는 페이지에 실제로 나온 글자의 조각만 받습니다. 조각을 모두 합치면 D2Coding의 모든 글자(19,966자)를 덮으므로 새 글에 어떤 글자가 나와도 깨지지 않습니다.
+
+| 파일 | 역할 |
+| --- | --- |
+| `src/assets/fonts/D2Coding-*.ttf` | 원본 TTF. 배포되지 않고, 빌드 때 OG 이미지(`src/pages/og.png.ts`, `src/pages/posts/[...slug]/index.png.ts`)와 조각 생성에만 쓴다 |
+| `scripts/fonts/korean-slices.json` | 조각 나누는 기준. Google Fonts Noto Sans KR의 unicode-range 120개+라틴 등 4개(한국어 글자 빈도순) |
+| `scripts/fonts/build_webfonts.py` | 조각 생성기. `public/fonts/blog-mono-*.woff2`와 `public/fonts/webfont.css`를 만든다 |
+| `scripts/fonts/check_coverage.py` | 빌드 결과와 글 원문에 나온 글자 중 조각에서 빠진 글자가 있는지 검사 |
+| `src/styles/webfont.test.ts` | CI에서 도는 간단한 검사(파일 존재, 한글 11,172자·ASCII 커버, 레이아웃 연결) |
+
+- `webfont.css`는 `Layout.astro`에서 `media="print"` -> `onload`로 렌더링을 막지 않게 불러옵니다. 글꼴은 `font-display: swap`이라 대체 고정폭 글꼴로 먼저 그린 뒤 바뀝니다.
+- **이름**: D2Coding은 OFL 1.1이며 "D2Coding"이 Reserved Font Name입니다. 서브셋은 OFL상 수정본이라 원래 이름을 쓸 수 없어서, 조각의 내부 이름과 CSS `font-family`를 `"Blog Mono"`로 바꿨습니다. 저작권·라이선스 정보는 그대로 두었고, 라이선스 전문은 `public/fonts/OFL.txt`, `src/assets/fonts/OFL.txt`에 있습니다.
+- 굵기는 400과 700 두 가지입니다. `font-semibold`(600) 이상은 700 조각을 씁니다.
+
+조각을 다시 만들 때(D2Coding 버전을 올리거나 나누는 기준을 바꿀 때)는 다음 순서로 진행합니다. 파이썬 도구는 레포 안의 가상환경(`.venv-fonts/`, git 제외)에 설치합니다.
+
+```bash
+uv venv .venv-fonts                                   # 또는 python3 -m venv .venv-fonts
+uv pip install --python .venv-fonts/bin/python fonttools brotli
+.venv-fonts/bin/python scripts/fonts/build_webfonts.py   # 조각 260개 + webfont.css 생성(끝에 prettier 실행)
+pnpm run build
+.venv-fonts/bin/python scripts/fonts/check_coverage.py   # missing 0이어야 한다
+```
+
+`check_coverage.py`의 `fallback` 목록은 D2Coding 자체에 없는 글자(이모지 등)입니다. 이 글자들은 원래부터 대체 글꼴로 그려지므로 실패로 치지 않습니다.

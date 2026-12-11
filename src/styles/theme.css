@@ -7,8 +7,8 @@
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-border: var(--border);
-  --font-app: "D2Coding", monospace;
-  --font-code: "D2Coding", monospace;
+  --font-app: "Blog Mono", monospace;
+  --font-code: "Blog Mono", monospace;
 }
 
 /* Light theme values */
