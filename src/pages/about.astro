@@ -28,7 +28,8 @@ const { Content } = await render(about);
 
   <Breadcrumb />
 
-  <Main pageTitle={about.data.title} class="app-prose">
+  <!-- break-keep: wrap Korean text between words, not inside them. -->
+  <Main pageTitle={about.data.title} class="app-prose break-keep">
     <Content />
   </Main>
 
