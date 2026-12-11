@@ -1,10 +1,12 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { readWoff2Cmap } from "./woff2Cmap";
 
 // Guards the generated unicode-range slices (scripts/fonts/build_webfonts.py).
 // The full per-character check against the D2Coding cmap lives in
-// scripts/fonts/check_coverage.py; this test keeps the cheap invariants in CI.
+// scripts/fonts/check_coverage.py; this test keeps the invariants in CI,
+// including that every declared codepoint really draws from its slice.
 
 const ROOT = process.cwd();
 const FONTS_DIR = path.join(ROOT, "public/fonts");
@@ -17,6 +19,14 @@ const HANGUL_LAST = 0xd7a3;
 const ASCII_FIRST = 0x21;
 const ASCII_LAST = 0x7e;
 const WEIGHTS = [400, 700] as const;
+const NOTDEF_GLYPH_ID = 0;
+
+// Unicode general category Cc: C0 controls, DEL and C1 controls.
+const isControl = (cp: number): boolean =>
+  cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f);
+
+const hex = (cp: number): string =>
+  `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`;
 
 type FontFace = { weight: number; url: string; codepoints: Set<number> };
 
@@ -105,6 +115,25 @@ describe("webfont slices", () => {
 
     expect(used.length).toBeGreaterThan(0);
     expect(used.filter(cp => !regular.has(cp))).toEqual([]);
+  });
+
+  it("declares no control characters in any unicode-range", () => {
+    const declared = faces.flatMap(f =>
+      [...f.codepoints].filter(isControl).map(cp => `${f.url} ${hex(cp)}`)
+    );
+
+    expect(declared).toEqual([]);
+  });
+
+  it("maps every declared codepoint to a real glyph in its slice", () => {
+    const unmapped = faces.flatMap(face => {
+      const cmap = readWoff2Cmap(readFileSync(path.join(FONTS_DIR, face.url)));
+      return [...face.codepoints]
+        .filter(cp => (cmap.get(cp) ?? NOTDEF_GLYPH_ID) === NOTDEF_GLYPH_ID)
+        .map(cp => `${face.url} ${hex(cp)}`);
+    });
+
+    expect(unmapped).toEqual([]);
   });
 
   it("is linked from the layout without blocking render", () => {

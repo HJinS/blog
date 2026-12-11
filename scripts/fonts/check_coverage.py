@@ -4,9 +4,10 @@ Collects characters from the built HTML (dist/) and the post sources
 (src/content/posts/), then compares them with the unicode-range union of each
 weight in the generated CSS and with the original D2Coding cmap.
 
-  missing  : D2Coding has the character but no slice covers it -> must be 0
-  fallback : D2Coding itself lacks the character (emoji etc.); the browser
-             used a fallback font before this change too
+  missing  : D2Coding draws the character but no slice covers it -> must be 0
+  fallback : D2Coding itself lacks the character (emoji etc.), or has no usable
+             glyph for it (see usable_codepoints in build_webfonts.py); the
+             browser draws it with a fallback font
 
 Usage (from the repo root, after `pnpm run build`):
   .venv-fonts/bin/python scripts/fonts/check_coverage.py
@@ -21,7 +22,14 @@ import sys
 from html.parser import HTMLParser
 from pathlib import Path
 
-from build_webfonts import CSS_OUT, REPO_ROOT, SOURCE_DIR, WEIGHTS, parse_unicode_range
+from build_webfonts import (
+    CSS_OUT,
+    REPO_ROOT,
+    SOURCE_DIR,
+    WEIGHTS,
+    parse_unicode_range,
+    usable_codepoints,
+)
 from fontTools.ttLib import TTFont
 
 SKIPPED_TAGS = {"script", "style", "noscript"}
@@ -96,7 +104,7 @@ def main() -> int:
 
     failed = False
     for weight, (file_name, _style) in WEIGHTS.items():
-        font_cmap = set(TTFont(SOURCE_DIR / file_name, lazy=True).getBestCmap())
+        font_cmap = usable_codepoints(TTFont(SOURCE_DIR / file_name))
         covered = coverage.get(weight, set())
         missing = (used & font_cmap) - covered
         fallback = used - font_cmap
