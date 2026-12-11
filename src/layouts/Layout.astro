@@ -28,6 +28,12 @@ const {
 
 const socialImageURL = new URL(ogImage, Astro.site ?? Astro.url);
 const rssHref = getAssetPath("rss.xml");
+
+// D2Coding split into unicode-range WOFF2 slices (scripts/fonts/). The
+// stylesheet loads without blocking render; text paints in the fallback
+// monospace first and swaps in, as font-display: swap already did. The
+// ClientRouter keeps this <link> across navigations because the href matches.
+const webfontHref = getAssetPath("fonts/webfont.css");
 ---
 
 <!doctype html>
@@ -49,6 +55,13 @@ const rssHref = getAssetPath("rss.xml");
     />
     <link rel="apple-touch-icon" href={getAssetPath("apple-touch-icon.png")} />
     <link rel="manifest" href={getAssetPath("manifest.json")} />
+    <link
+      rel="stylesheet"
+      href={webfontHref}
+      media="print"
+      onload="this.media='all'"
+    />
+    <noscript><link rel="stylesheet" href={webfontHref} /></noscript>
     <link rel="canonical" href={canonicalURL} />
     <meta name="generator" content={Astro.generator} />
 
