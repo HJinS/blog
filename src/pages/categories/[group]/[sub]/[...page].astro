@@ -10,7 +10,8 @@ import Footer from "@/components/Footer.astro";
 import Pagination from "@/components/Pagination.astro";
 import { getCategoryTree } from "@/utils/getUniqueCategories";
 import { getPostCategoryPath } from "@/utils/getPostPaths";
-import { getSortedPosts } from "@/utils/getSortedPosts";
+import { postFilter } from "@/utils/postFilter";
+import { sortByReadingOrder } from "@/utils/readingOrder";
 import { getCategoryInfo } from "@/utils/getCategoryInfo";
 import { tplStr, useTranslations } from "@/i18n";
 import config from "@/config";
@@ -21,8 +22,9 @@ export async function getStaticPaths({ paginate }: GetStaticPathsOptions) {
 
   return tree.flatMap(({ group, subs }) =>
     subs.flatMap(({ sub }) => {
-      const subPosts = getSortedPosts(
-        posts.filter(({ filePath }) => {
+      // Same order as the prev/next navigation inside the category.
+      const subPosts = sortByReadingOrder(
+        posts.filter(postFilter).filter(({ filePath }) => {
           const [g, s] = getPostCategoryPath(filePath);
           return g === group && s === sub;
         })
