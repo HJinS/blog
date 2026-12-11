@@ -39,7 +39,7 @@ export default {
   },
   pages: {
     categoryTitle: "Category",
-    categoryDesc: "All the articles in the category",
+    categoryDesc: 'All the articles in the category "{{category}}".',
 
     categoriesTitle: "Categories",
     categoriesDesc: "All the categories of posts.",
