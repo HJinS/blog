@@ -1,19 +1,26 @@
 ---
 /**
- * Label text of <SequenceTimeline> as unbreakable pieces. A line may wrap
- * only at a space or a <wbr> (after a slash), never inside a piece.
+ * Text of <SequenceTimeline> (participant names and labels) as unbreakable
+ * pieces. A line may wrap only at a space or a <wbr>, never inside a piece.
+ * Everything is rendered from one expression so no stray whitespace lands
+ * between pieces. The optional `lead` slot (a message's number badge) is
+ * glued to the first piece, so it never sits alone on a line.
  */
 import type { LabelToken } from "./sequenceWidth";
 
 type Props = { tokens: readonly LabelToken[] };
 
 const { tokens } = Astro.props;
+const lead = Astro.slots.has("lead") ? await Astro.slots.render("lead") : "";
 ---
 
 {
-  tokens.map(token =>
+  tokens.map((token, index) =>
     "piece" in token ? (
-      <span class="whitespace-nowrap">{token.piece}</span>
+      <span class="whitespace-nowrap">
+        {index === 0 && <Fragment set:html={lead} />}
+        {token.piece}
+      </span>
     ) : token.gap === "wbr" ? (
       <wbr />
     ) : (

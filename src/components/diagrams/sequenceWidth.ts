@@ -40,7 +40,10 @@ const LABEL_FONT_REM = 0.75;
 const HEAD_CHROME_REM = 1.6;
 /** Message padding, number badge and label padding (rem). */
 const MESSAGE_CHROME_REM = 2.9;
-/** Self messages lose half a rem to the column inset (rem). */
+/**
+ * Self messages lose half a rem to the column inset (rem). Their text may
+ * run 1.6 columns past the loop, so fitting one column is a safe estimate.
+ */
 const SELF_CHROME_REM = 2.4;
 /** Note inset and padding (rem). */
 const NOTE_CHROME_REM = 1.5;
@@ -118,9 +121,9 @@ export function labelWords(text: string): string[][] {
 /** A piece of a label, or the gap after it: a space or a <wbr>. */
 export type LabelToken = { piece: string } | { gap: " " | "wbr" };
 
-/** `labelWords` flattened into pieces and the gaps between them. */
-export function labelTokens(text: string): LabelToken[] {
-  return labelWords(text).flatMap((pieces, wordIndex) =>
+/** Words of pieces flattened into pieces and the gaps between them. */
+function toTokens(words: readonly (readonly string[])[]): LabelToken[] {
+  return words.flatMap((pieces, wordIndex) =>
     pieces.flatMap((piece, pieceIndex): LabelToken[] => {
       if (pieceIndex > 0) return [{ gap: "wbr" }, { piece }];
       return wordIndex > 0 ? [{ gap: " " }, { piece }] : [{ piece }];
@@ -128,31 +131,55 @@ export function labelTokens(text: string): LabelToken[] {
   );
 }
 
+/** A message or note label as tokens (`labelWords`). */
+export function labelTokens(text: string): LabelToken[] {
+  return toTokens(labelWords(text));
+}
+
+/** A participant name as tokens (`headWords`). */
+export function headTokens(label: string): LabelToken[] {
+  return toTokens(headWords(label));
+}
+
 function longestPieceEm(words: readonly (readonly string[])[]): number {
   return Math.max(0, ...words.flat().map(piece => textWidthEm(piece)));
 }
 
-function labelNeed(row: ResolvedRow): number {
+/** How wide a column must be for a label: wrapped text and longest piece. */
+type LabelNeed = { text: number; piece: number };
+
+function labelNeed(row: ResolvedRow): LabelNeed {
   const text = textWidthEm(row.text) * LABEL_FONT_REM;
   // A piece cannot wrap, so the label is at least as wide as its longest
   // piece. For messages the chrome counts the number badge, which stays on
   // the first line with the first piece.
   const piece = longestPieceEm(labelWords(row.text)) * LABEL_FONT_REM;
   if (row.kind === "note") {
-    return (
-      (Math.max(text / NOTE_LINES, piece) + NOTE_CHROME_REM) / (row.span + 1)
-    );
+    const columns = row.span + 1;
+    return {
+      text: (text / NOTE_LINES + NOTE_CHROME_REM) / columns,
+      piece: (piece + NOTE_CHROME_REM) / columns,
+    };
   }
   if (row.direction === "self") {
-    return Math.max(text / SELF_LINES, piece) + SELF_CHROME_REM;
+    return {
+      text: text / SELF_LINES + SELF_CHROME_REM,
+      piece: piece + SELF_CHROME_REM,
+    };
   }
-  return (
-    (Math.max(text / MESSAGE_LINES, piece) + MESSAGE_CHROME_REM) / row.span
-  );
+  return {
+    text: (text / MESSAGE_LINES + MESSAGE_CHROME_REM) / row.span,
+    piece: (piece + MESSAGE_CHROME_REM) / row.span,
+  };
 }
 
-function rowNeed(row: ResolvedRow, labelCap: number): number {
-  return Math.min(labelCap, labelNeed(row));
+/**
+ * Wrapping text widens a column up to the label cap; an unbreakable piece
+ * may go further, up to the text column's share, so it is not cut.
+ */
+function rowNeed(row: ResolvedRow, labelCap: number, fitRem: number): number {
+  const need = labelNeed(row);
+  return Math.max(Math.min(labelCap, need.text), Math.min(fitRem, need.piece));
 }
 
 function allRows(sequence: ResolvedSequence): ResolvedRow[] {
@@ -174,7 +201,7 @@ export function columnMinRem(sequence: ResolvedSequence): number {
   const labelCap = Math.min(MAX_LABEL_COLUMN_REM, fitRem);
   const needs = [
     ...sequence.participants.map(participant => headNeed(participant.label)),
-    ...allRows(sequence).map(row => rowNeed(row, labelCap)),
+    ...allRows(sequence).map(row => rowNeed(row, labelCap, fitRem)),
   ];
   const widest = Math.max(floor, ...needs);
   return Math.min(MAX_COLUMN_REM, roundUp(widest));
@@ -182,8 +209,7 @@ export function columnMinRem(sequence: ResolvedSequence): number {
 
 /**
  * Columns narrower than the usual minimum (many participants squeezed into
- * the text column) get tighter label padding, and self messages may run
- * past their own column (SequenceRow.astro).
+ * the text column) get tighter message label padding (SequenceRow.astro).
  */
 export function isCompact(columnRem: number): boolean {
   return columnRem < MIN_COLUMN_REM;

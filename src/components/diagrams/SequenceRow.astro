@@ -11,9 +11,6 @@ type Props = { row: ResolvedRow };
 
 const { row } = Astro.props;
 const tokens = labelTokens(row.text);
-// The number badge is glued to the first piece.
-const [lead, ...rest] = tokens;
-const leadText = lead && "piece" in lead ? lead.piece : "";
 ---
 
 {
@@ -40,19 +37,19 @@ const leadText = lead && "piece" in lead ? lead.piece : "";
     >
       <p class="message m-0 text-xs leading-snug break-keep">
         <span class="label">
-          <span class="whitespace-nowrap">
-            <span class="number" aria-hidden="true">
-              {row.number}
-            </span>
-            <span class="sr-only">
-              {row.number}. {row.fromLabel}
-              {row.direction === "self" ? " 자체 처리" : ` → ${row.toLabel}`}
-              {row.reply ? " 응답" : ""}
-              {row.lost ? " (도달하지 못함)" : ""}:
-            </span>
-            {leadText}
-          </span>
-          <LabelTokens tokens={rest} />
+          <LabelTokens tokens={tokens}>
+            <Fragment slot="lead">
+              <span class="number" aria-hidden="true">
+                {row.number}
+              </span>
+              <span class="sr-only">
+                {row.number}. {row.fromLabel}
+                {row.direction === "self" ? " 자체 처리" : ` → ${row.toLabel}`}
+                {row.reply ? " 응답" : ""}
+                {row.lost ? " (도달하지 못함)" : ""}:
+              </span>
+            </Fragment>
+          </LabelTokens>
         </span>
       </p>
       <span class="arrow" aria-hidden="true" />
@@ -168,8 +165,16 @@ const leadText = lead && "piece" in lead ? lead.piece : "";
   }
 
   /* A self message loops out to the right of its lifeline. */
+  /*
+   * A self message is the only thing on its row, so its text may run up to
+   * 1.6 columns past the loop instead of wrapping into a tall stack, but
+   * never past the edge of the board.
+   */
   .row[data-direction="self"] .message {
-    width: calc(1 / var(--cols) * 100% - 0.5rem);
+    width: min(
+      1.6 / var(--cols) * 100% - 1.75rem,
+      (var(--cols) - var(--start) - 0.5) / var(--cols) * 100% - 1.75rem
+    );
     margin-left: calc((var(--start) + 0.5) / var(--cols) * 100% + 1.75rem);
     padding-inline: 0;
     text-align: left;
@@ -195,30 +200,15 @@ const leadText = lead && "piece" in lead ? lead.piece : "";
 
   /* On the last column the loop and the text go to the left instead. */
   .row[data-loop="left"] .message {
-    margin-left: calc(
-      (var(--start) - 0.5) / var(--cols) * 100% + 0.5rem - 1.75rem
-    );
-    text-align: right;
-  }
-
-  /*
-   * Narrow columns: a self message may run 1.6 columns past its loop (it is
-   * the only thing on its row) instead of wrapping into a tall stack, but
-   * never past the edge of the board.
-   */
-  :global([data-compact]) .row[data-direction="self"] .message {
-    width: min(
+    --self-width: min(
       1.6 / var(--cols) * 100% - 1.75rem,
-      (var(--cols) - var(--start) - 0.5) / var(--cols) * 100% - 1.75rem
+      (var(--start) + 0.5) / var(--cols) * 100% - 1.75rem
     );
-  }
-
-  :global([data-compact]) .row[data-loop="left"] .message {
-    --self-width: calc(1.6 / var(--cols) * 100% - 1.75rem);
     width: var(--self-width);
     margin-left: calc(
       (var(--start) + 0.5) / var(--cols) * 100% - 1.75rem - var(--self-width)
     );
+    text-align: right;
   }
 
   .row[data-loop="left"] .arrow {
