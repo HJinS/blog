@@ -13,7 +13,7 @@ import { getCategoryTree } from "@/utils/getUniqueCategories";
 import { getPostCategoryPath } from "@/utils/getPostPaths";
 import { getSortedPosts } from "@/utils/getSortedPosts";
 import { getCategoryInfo } from "@/utils/getCategoryInfo";
-import { useTranslations } from "@/i18n";
+import { tplStr, useTranslations } from "@/i18n";
 import config from "@/config";
 
 export async function getStaticPaths({ paginate }: GetStaticPathsOptions) {
@@ -41,7 +41,8 @@ const pageSuffix =
   page.currentPage > 1 ? ` (${t.pagination.page} ${page.currentPage})` : "";
 const info = getCategoryInfo([group]);
 const heading = info ? info.label : `${t.pages.categoryTitle}: ${group}`;
-const pageDesc = info?.description ?? `${t.pages.categoryDesc} "${group}".`;
+const pageDesc =
+  info?.description ?? tplStr(t.pages.categoryDesc, { category: group });
 ---
 
 <Layout

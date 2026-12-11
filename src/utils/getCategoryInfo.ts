@@ -7,7 +7,7 @@
  * each one should be unique and summarize what the category actually covers.
  *
  * When adding a new category folder, add an entry here too. Categories without
- * an entry fall back to the generic English text.
+ * an entry fall back to the generic `categoryDesc` text in `src/i18n`.
  */
 export type CategoryInfo = {
   label: string;
