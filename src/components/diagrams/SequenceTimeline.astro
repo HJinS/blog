@@ -15,7 +15,8 @@ import {
   type SequenceParticipant,
 } from "./sequenceModel";
 import SequenceRow from "./SequenceRow.astro";
-import { columnMinRem, headWords, isCompact } from "./sequenceWidth";
+import LabelTokens from "./LabelTokens.astro";
+import { columnMinRem, headTokens, isCompact } from "./sequenceWidth";
 
 type Props = {
   participants: readonly SequenceParticipant[];
@@ -48,17 +49,7 @@ const columnMin = columnMinRem(sequence);
             participants.map(participant => (
               <li class="border-border bg-muted/40 rounded-lg border px-2 py-2 text-center">
                 <span class="block text-sm leading-snug font-semibold text-balance break-keep">
-                  {headWords(participant.label).map((pieces, index) => (
-                    <>
-                      {index > 0 && " "}
-                      {pieces.map((piece, pieceIndex) => (
-                        <>
-                          {pieceIndex > 0 && <wbr />}
-                          <span class="whitespace-nowrap">{piece}</span>
-                        </>
-                      ))}
-                    </>
-                  ))}
+                  <LabelTokens tokens={headTokens(participant.label)} />
                 </span>
                 {participant.detail && (
                   <span class="text-muted-foreground block text-xs break-keep">

@@ -3,6 +3,7 @@ import { resolveSequence } from "./sequenceModel";
 import {
   BOARD_REM,
   columnMinRem,
+  headTokens,
   headWords,
   isCompact,
   labelTokens,
@@ -79,6 +80,18 @@ describe("labelTokens", () => {
   });
 });
 
+describe("headTokens", () => {
+  test("joins pieces of one word with a <wbr>, not a space", () => {
+    expect(headTokens("kube-proxy, LB")).toEqual([
+      { piece: "kube-" },
+      { gap: "wbr" },
+      { piece: "proxy," },
+      { gap: " " },
+      { piece: "LB" },
+    ]);
+  });
+});
+
 describe("isCompact", () => {
   test("is true only below the usual minimum column", () => {
     expect(isCompact(6)).toBe(true);
@@ -151,7 +164,7 @@ describe("columnMinRem", () => {
     const sequence = resolveSequence(participants(["A", "B"]), [
       { from: "P0", to: "P1", text: "EndpointSliceSet 갱신" },
     ]);
-    expect(columnMinRem(sequence)).toBe(8.5);
+    expect(columnMinRem(sequence)).toBe(9);
   });
 
   test("fits the longest unbreakable piece of a label on one line", () => {
@@ -160,7 +173,18 @@ describe("columnMinRem", () => {
     ]);
     // "disruptedPodsX에" (14 Latin and 1 Hangul, 8em) cannot wrap, which
     // needs more than the three-line share of the whole label.
-    expect(columnMinRem(sequence)).toBe(8.5);
+    expect(columnMinRem(sequence)).toBe(9);
+  });
+
+  test("lets an unbreakable label piece widen past the label cap", () => {
+    // "blockOwnerDeletionXYZ:" is 22 Latin characters: 8.25rem plus chrome
+    // is more than the 8.5rem label cap but within 4 columns' share.
+    const sequence = resolveSequence(participants(["A", "B", "C", "D"]), [
+      { from: "P0", to: "P1", text: "blockOwnerDeletionXYZ: true" },
+    ]);
+    const column = columnMinRem(sequence);
+    expect(column).toBeGreaterThan(MAX_LABEL_COLUMN_REM);
+    expect(column * 4).toBeLessThanOrEqual(BOARD_REM);
   });
 
   test("still scrolls when a name piece cannot fit the text column", () => {
@@ -217,7 +241,13 @@ describe("columnMinRem", () => {
           sections: [
             {
               label: "성공",
-              items: [{ from: "A", to: "B", text: "가".repeat(60) }],
+              items: [
+                {
+                  from: "A",
+                  to: "B",
+                  text: Array.from({ length: 15 }, () => "가나다라").join(" "),
+                },
+              ],
             },
           ],
         },
