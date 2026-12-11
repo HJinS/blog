@@ -12,6 +12,13 @@ Slicing:
   2. Characters D2Coding has but no Google slice lists go into extra
      "rest-NN" slices, so the slices together cover the whole TTF cmap.
 
+Only characters with a usable glyph go into a unicode-range (usable_codepoints):
+control characters (U+0000-001F, U+007F-009F), codepoints mapped to .notdef,
+and non-blank characters whose glyph has no outline are left out. D2Coding maps
+the C0 controls to box-like glyphs, so declaring them made collapsed newlines in
+HTML render as boxes; left out, the browser handles them itself or falls back.
+After building, every slice is reopened and checked (verify_slice).
+
 D2Coding is OFL-1.1 with Reserved Font Name "D2Coding". A subset is a Modified
 Version under the OFL, so the output fonts and the CSS family use WEB_FAMILY
 instead of the reserved name. Copyright and license metadata are kept.
@@ -25,10 +32,12 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
 from fontTools import subset
+from fontTools.pens.boundsPen import BoundsPen
 from fontTools.ttLib import TTFont
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,6 +58,12 @@ WEIGHTS = {
 # Name IDs that carry the font's name. Copyright (0), trademark (7),
 # manufacturer/designer (8, 9, 11, 12) and license (13, 14) stay as they are.
 NAME_IDS_TO_RENAME = (1, 3, 4, 6, 16, 17, 20)
+
+# Unicode categories whose glyph is expected to have no outline: space
+# separators (U+0020, U+00A0, U+2000-200A, ...) and format characters
+# (U+200B, U+FEFF, ...). Any other character with an empty glyph is left out.
+BLANK_CATEGORIES = frozenset({"Zs", "Cf"})
+CONTROL_CATEGORY = "Cc"
 
 
 @dataclass(frozen=True)
@@ -87,6 +102,34 @@ def format_unicode_range(codepoints: tuple[int, ...]) -> str:
         ranges.append(f"U+{start:X}" if start == prev else f"U+{start:X}-{prev:X}")
         start = prev = cp
     return ", ".join(ranges)
+
+
+def is_control(codepoint: int) -> bool:
+    return unicodedata.category(chr(codepoint)) == CONTROL_CATEGORY
+
+
+def has_outline(glyph_set, glyph_name: str) -> bool:
+    pen = BoundsPen(glyph_set)
+    glyph_set[glyph_name].draw(pen)
+    return pen.bounds is not None
+
+
+def usable_codepoints(font: TTFont) -> set[int]:
+    """Codepoints of the font cmap that draw a real glyph.
+
+    Leaves out control characters, codepoints mapped to .notdef, and non-blank
+    characters whose glyph has no outline.
+    """
+    notdef = font.getGlyphOrder()[0]
+    glyph_set = font.getGlyphSet()
+    usable: set[int] = set()
+    for codepoint, glyph_name in font.getBestCmap().items():
+        if is_control(codepoint) or glyph_name == notdef:
+            continue
+        blank_ok = unicodedata.category(chr(codepoint)) in BLANK_CATEGORIES
+        if blank_ok or has_outline(glyph_set, glyph_name):
+            usable.add(codepoint)
+    return usable
 
 
 def plan_slices(font_codepoints: set[int]) -> list[Slice]:
@@ -157,7 +200,24 @@ def build_slice(
     rename_font(font, style)
     font.flavor = "woff2"
     font.save(out_path)
+    verify_slice(out_path, codepoints)
     return out_path.stat().st_size
+
+
+def verify_slice(path: Path, codepoints: tuple[int, ...]) -> None:
+    """Fail the build if a declared codepoint would not draw from this slice."""
+    font = TTFont(path)
+    cmap = font.getBestCmap()
+    notdef = font.getGlyphOrder()[0]
+    problems = [
+        f"U+{cp:04X}"
+        for cp in codepoints
+        if is_control(cp) or cmap.get(cp, notdef) == notdef
+    ]
+    if problems:
+        raise SystemExit(
+            f"{path.name}: control or unmapped codepoints: {', '.join(problems)}"
+        )
 
 
 def font_face_css(weight: int, file_name: str, slice_: Slice) -> str:
@@ -188,7 +248,7 @@ def build(out_dir: Path, css_out: Path, keep_hinting: bool) -> None:
     blocks: list[str] = [header]
     for weight, (file_name, style) in WEIGHTS.items():
         source = SOURCE_DIR / file_name
-        codepoints = set(TTFont(source, lazy=True).getBestCmap())
+        codepoints = usable_codepoints(TTFont(source))
         slices = plan_slices(codepoints)
         total = 0
         for slice_ in slices:

@@ -257,7 +257,9 @@ pnpm test
 
 ## 9. 사이트 글꼴(D2Coding 웹 폰트) 다시 만들기
 
-사이트 글꼴은 D2Coding이지만, 원본 TTF(굵기당 4MB 이상)를 그대로 내려보내지 않습니다. Google Fonts처럼 `unicode-range`로 나눈 작은 WOFF2 조각 260개(Regular 130, Bold 130)를 쓰고, 브라우저는 페이지에 실제로 나온 글자의 조각만 받습니다. 조각을 모두 합치면 D2Coding의 모든 글자(19,966자)를 덮으므로 새 글에 어떤 글자가 나와도 깨지지 않습니다.
+사이트 글꼴은 D2Coding이지만, 원본 TTF(굵기당 4MB 이상)를 그대로 내려보내지 않습니다. Google Fonts처럼 `unicode-range`로 나눈 작은 WOFF2 조각 260개(Regular 130, Bold 130)를 쓰고, 브라우저는 페이지에 실제로 나온 글자의 조각만 받습니다. 조각을 모두 합치면 D2Coding에서 실제로 그릴 수 있는 모든 글자(19,933자)를 덮으므로 새 글에 어떤 글자가 나와도 깨지지 않습니다.
+
+원본 cmap(19,966자) 중 제어 문자(U+0000-001F, U+007F) 33자는 어느 조각의 `unicode-range`에도 넣지 않습니다. D2Coding은 이 문자들을 네모 모양 글리프로 그리기 때문에, 선언해 두면 HTML 속 줄바꿈(U+000A)처럼 공백으로 접히는 문자가 네모로 보입니다(경로 표시의 `» ▯Dev` 버그). 같은 이유로 .notdef에 매핑된 문자와, 공백·서식 문자(Zs, Cf)가 아닌데 외곽선이 없는 글리프도 뺍니다(`build_webfonts.py`의 `usable_codepoints`). 공백류(U+0020, U+00A0, U+2000-200B, U+202F, U+205F, U+FEFF)는 원본에 전용 글리프가 있어서 그대로 둡니다.
 
 | 파일 | 역할 |
 | --- | --- |
@@ -265,7 +267,8 @@ pnpm test
 | `scripts/fonts/korean-slices.json` | 조각 나누는 기준. Google Fonts Noto Sans KR의 unicode-range 120개+라틴 등 4개(한국어 글자 빈도순) |
 | `scripts/fonts/build_webfonts.py` | 조각 생성기. `public/fonts/blog-mono-*.woff2`와 `public/fonts/webfont.css`를 만든다 |
 | `scripts/fonts/check_coverage.py` | 빌드 결과와 글 원문에 나온 글자 중 조각에서 빠진 글자가 있는지 검사 |
-| `src/styles/webfont.test.ts` | CI에서 도는 간단한 검사(파일 존재, 한글 11,172자·ASCII 커버, 레이아웃 연결) |
+| `src/styles/webfont.test.ts` | CI에서 도는 검사(파일 존재, 한글 11,172자·ASCII 커버, 제어 문자 미선언, 선언한 모든 글자가 그 조각 cmap에서 .notdef가 아닌 글리프로 매핑되는지, 레이아웃 연결) |
+| `src/styles/woff2Cmap.ts` | 위 테스트가 쓰는 WOFF2 cmap 읽기(파이썬 없이 Node `zlib` brotli로 푼다) |
 
 - `webfont.css`는 `Layout.astro`에서 `media="print"` -> `onload`로 렌더링을 막지 않게 불러옵니다. 글꼴은 `font-display: swap`이라 대체 고정폭 글꼴로 먼저 그린 뒤 바뀝니다.
 - **이름**: D2Coding은 OFL 1.1이며 "D2Coding"이 Reserved Font Name입니다. 서브셋은 OFL상 수정본이라 원래 이름을 쓸 수 없어서, 조각의 내부 이름과 CSS `font-family`를 `"Blog Mono"`로 바꿨습니다. 저작권·라이선스 정보는 그대로 두었고, 라이선스 전문은 `public/fonts/OFL.txt`, `src/assets/fonts/OFL.txt`에 있습니다.
@@ -276,7 +279,8 @@ pnpm test
 ```bash
 uv venv .venv-fonts                                   # 또는 python3 -m venv .venv-fonts
 uv pip install --python .venv-fonts/bin/python fonttools brotli
-.venv-fonts/bin/python scripts/fonts/build_webfonts.py   # 조각 260개 + webfont.css 생성(끝에 prettier 실행)
+.venv-fonts/bin/python scripts/fonts/build_webfonts.py   # 조각 260개 + webfont.css 생성(조각마다 cmap 검증, 끝에 prettier 실행)
+pnpm run test                                         # webfont.test.ts가 조각 cmap을 다시 검사
 pnpm run build
 .venv-fonts/bin/python scripts/fonts/check_coverage.py   # missing 0이어야 한다
 ```
