@@ -17,6 +17,7 @@ order: 7
 import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 import StateDiagram from "@/components/diagrams/StateDiagram.astro";
+import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
 
 ## 개요
 
@@ -48,19 +49,42 @@ import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 
 종속 오브젝트를 자동으로 지우려면 "누가 누구의 자식인가"를 어딘가 저장해야 한다. 쿠버네티스는 이 정보를 소유자가 아니라 종속 오브젝트의 `ownerReferences`에 적는다. 소유자는 자기 자식 목록을 모른다.
 
-```
-Deployment web   uid=d-111   (ownerReferences: none)
-      ^
-      | owner
-ReplicaSet web-7c9f  uid=r-222   owner -> d-111
-      ^                ^
-      | owner          | owner
-Pod web-7c9f-aaa    Pod web-7c9f-bbb      owner -> r-222
-
-One entry stored in each Pod:
-  kind: ReplicaSet, name: web-7c9f, uid: r-222,
-  controller: true, blockOwnerDeletion: true
-```
+<BlockDiagram
+  label="종속 오브젝트의 ownerReferences가 uid로 소유자를 가리키는 구조"
+  items={[
+    {
+      title: "Deployment web",
+      tag: "uid=d-111",
+      lines: ["ownerReferences: 없음"],
+    },
+    { link: "owner", detail: "종속 -> 소유자, uid로 가리킴", direction: "up" },
+    {
+      title: "ReplicaSet web-7c9f",
+      tag: "uid=r-222",
+      lines: ["ownerReferences -> d-111"],
+    },
+    { link: "owner", detail: "두 Pod 모두 uid로 가리킴", direction: "up" },
+    {
+      row: [
+        { title: "Pod web-7c9f-aaa", lines: ["ownerReferences -> r-222"] },
+        { title: "Pod web-7c9f-bbb", lines: ["ownerReferences -> r-222"] },
+      ],
+    },
+    { link: "Pod마다 저장된 항목 1개", dashed: true },
+    {
+      title: "ownerReferences 항목",
+      tag: "Pod마다 1개",
+      lines: [
+        "kind: ReplicaSet",
+        "name: web-7c9f",
+        "uid: r-222",
+        "controller: true",
+        "blockOwnerDeletion: true",
+      ],
+      tone: "accent",
+    },
+  ]}
+/>
 
 화살표는 종속 -> 소유자 방향으로 저장된다. 판정 기준은 이름이 아니라 uid다. 자식 쪽에만 적는 이유는 쓰기 경합을 줄이기 위해서다. 소유자가 자식 목록을 들고 있으면 자식이 생기고 사라질 때마다 소유자를 갱신해야 하고, 그만큼 409 충돌이 늘어난다([resourceVersion과 낙관적 동시성](/posts/dev/kubernetes/resourceversion-optimistic-concurrency/) 참고). 자식 쪽에 두면 생성 시 한 번만 쓰면 되고, 소유자 -> 자식 방향의 역인덱스는 GC가 메모리에서 만든다.
 
