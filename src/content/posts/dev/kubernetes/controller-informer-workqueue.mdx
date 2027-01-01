@@ -17,6 +17,7 @@ order: 6
 import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 import StateDiagram from "@/components/diagrams/StateDiagram.astro";
+import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
 
 ## 개요
 
@@ -67,26 +68,40 @@ Deployment의 replicas를 3으로 두고 Pod 하나를 지우면, 잠시 뒤 Pod
 
 컨트롤러는 시작할 때 오브젝트 종류마다 list로 전체와 그 시점의 resourceVersion을 받고, 그 값부터 watch를 건다. watch가 끊기면 마지막 값으로 다시 걸고, 410 Gone이면 list부터 다시 한다. 처음 한 번은 전체 레벨을 알아야 하고, 그 뒤로는 차이만 받는 편이 싸기 때문이다. 이 일을 하는 부품이 client-go의 Reflector다.
 
-```
- kube-apiserver (watch cache)
-        |  list once, then watch from resourceVersion
-        v
- +-----------+     +-----------+     +--------------------+
- | Reflector | --> | DeltaFIFO | --> | informer loop      |
- | list+watch|     | per-key   |     |  1. update Indexer |
- | re-list on|     | Delta list|     |  2. call handlers  |
- | 410 Gone  |     +-----------+     +--------------------+
- +-----------+                          |            |
-                                        v            v
-                                 +-----------+   OnAdd / OnUpdate
-                                 | Indexer   |   OnDelete
-                                 | local     |   (handlers)
-                                 | cache     |
-                                 +-----------+
-                                      ^
-                                      | lister reads here
-                                 worker (reconcile)
-```
+<BlockDiagram
+  label="Reflector, DeltaFIFO, Indexer로 이어지는 informer 구조"
+  items={[
+    { title: "kube-apiserver", tag: "watch cache" },
+    {
+      link: "처음 한 번 list,",
+      detail: "그다음 resourceVersion부터 watch",
+    },
+    {
+      title: "Reflector",
+      lines: ["list + watch", "410 Gone이면 list부터 다시"],
+    },
+    { link: "" },
+    { title: "DeltaFIFO", lines: ["키별 Delta 목록"] },
+    { link: "" },
+    {
+      title: "informer 루프",
+      lines: ["먼저 Indexer 갱신", "그다음 핸들러 호출"],
+      tone: "accent",
+    },
+    { link: "" },
+    {
+      row: [
+        { title: "Indexer", tag: "로컬 캐시" },
+        {
+          title: "핸들러",
+          lines: ["OnAdd", "OnUpdate", "OnDelete"],
+        },
+      ],
+    },
+    { link: "lister로 Indexer를 읽음", direction: "up" },
+    { title: "워커", tag: "reconcile", tone: "muted" },
+  ]}
+/>
 
 DeltaFIFO는 받은 변경을 오브젝트 키별 Delta 목록(Added, Updated, Deleted)으로 쌓는다. 처리가 늦어도 키별 순서를 잃지 않기 위해서다. informer는 Delta를 꺼내 로컬 캐시(Indexer)를 먼저 고치고, 그다음 핸들러를 부른다. 핸들러가 불릴 때는 캐시가 이미 새 상태다.
 
