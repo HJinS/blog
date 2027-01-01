@@ -1,0 +1,153 @@
+---
+/**
+ * Static lane timeline (no client JS): one lane per case being compared,
+ * all over the same left-to-right time axis cut into equal slots. Each bar
+ * sits on its own line in its lane, so bars can overlap and bars in
+ * different lanes line up in time. Faint slot guides keep the columns
+ * readable; labels wrap inside their bar on narrow screens. See NOTE.md.
+ */
+import { resolveLanes, type Lane, type LaneTone } from "./laneModel";
+
+type Props = {
+  lanes: readonly Lane[];
+  /** Number of equal slots the time axis is cut into. */
+  slots: number;
+  /** Name of the axis shown above the lanes. */
+  axis?: string;
+  /** Short text under the diagram. */
+  caption?: string;
+  /** Accessible name of the diagram when there is no caption. */
+  label?: string;
+};
+
+const { lanes, slots, axis = "시간", caption, label } = Astro.props;
+const resolved = resolveLanes(lanes, slots);
+
+/* Backgrounds live in the style block: they must be opaque to hide the slot guides. */
+const BAR_BORDER: Record<LaneTone, string> = {
+  default: "border-border",
+  accent: "border-accent/60",
+  danger: "border-red-500/60",
+  muted: "border-border border-dashed",
+};
+---
+
+<figure
+  class="lanes not-prose border-border bg-background text-foreground my-8 rounded-xl border p-3 sm:p-5"
+  data-diagram="lane"
+  data-pagefind-ignore
+  aria-label={caption ? undefined : label}
+>
+  <p
+    class="axis text-muted-foreground m-0 mb-2 flex items-center gap-2 text-xs"
+    aria-hidden="true"
+  >
+    <span class="shrink-0">{axis}</span>
+    <span class="axis-line"></span>
+  </p>
+  <ul class="m-0 flex list-none flex-col gap-3 p-0">
+    {
+      resolved.map(lane => (
+        <li>
+          <section
+            class="border-border rounded-lg border px-2.5 pt-2 pb-2.5 sm:px-3"
+            aria-label={lane.label}
+          >
+            <p class="m-0 mb-2 text-sm leading-snug break-keep">
+              <span class="font-semibold">{lane.label}</span>
+              {lane.detail && (
+                <span class="text-muted-foreground text-xs">
+                  {" "}
+                  {lane.detail}
+                </span>
+              )}
+            </p>
+            <ol class="track m-0 grid list-none gap-y-1.5 p-0">
+              {lane.bars.map(bar => (
+                <li
+                  class={`bar rounded border px-2 py-1 text-xs leading-snug break-keep ${BAR_BORDER[bar.tone]}`}
+                  data-tone={bar.tone}
+                  style={`grid-column: ${bar.column}`}
+                  data-ongoing={bar.ongoing ? "" : undefined}
+                >
+                  <span class="sr-only">{bar.span}: </span>
+                  {bar.label}
+                  {bar.ongoing && <span class="sr-only"> (계속)</span>}
+                </li>
+              ))}
+            </ol>
+          </section>
+        </li>
+      ))
+    }
+  </ul>
+  {
+    caption && (
+      <figcaption class="text-muted-foreground mt-3 text-center text-xs">
+        {caption}
+      </figcaption>
+    )
+  }
+</figure>
+
+<style define:vars={{ slots }}>
+  /* An arrow pointing right: time flows left to right. */
+  .axis-line {
+    position: relative;
+    flex: 1;
+    border-top: 1.5px solid var(--muted-foreground);
+  }
+
+  .axis-line::after {
+    position: absolute;
+    top: -5.25px;
+    right: 0;
+    border: 4.5px solid transparent;
+    border-right: 0;
+    border-left: 6px solid var(--muted-foreground);
+    content: "";
+  }
+
+  /* Equal slots with a faint guide at each slot boundary. */
+  .track {
+    grid-template-columns: repeat(var(--slots), minmax(0, 1fr));
+    background-image: linear-gradient(
+      to right,
+      var(--border) 1px,
+      transparent 1px
+    );
+    background-size: calc(100% / var(--slots)) 100%;
+  }
+
+  /* Same tints as the other diagrams, mixed into the page background so
+     the slot guides do not show through. */
+  .bar {
+    margin-inline: 2px;
+    overflow-wrap: anywhere;
+    background-color: color-mix(in srgb, var(--muted) 60%, var(--background));
+  }
+
+  .bar[data-tone="accent"] {
+    background-color: color-mix(in srgb, var(--accent) 10%, var(--background));
+  }
+
+  .bar[data-tone="danger"] {
+    background-color: color-mix(in srgb, #ef4444 10%, var(--background));
+  }
+
+  .bar[data-tone="muted"] {
+    background-color: var(--background);
+  }
+
+  /* A bar that keeps going past the axis ends in an arrow head. */
+  .bar[data-ongoing] {
+    padding-right: 1rem;
+    clip-path: polygon(
+      0 0,
+      calc(100% - 0.6rem) 0,
+      100% 50%,
+      calc(100% - 0.6rem) 100%,
+      0 100%
+    );
+  }
+</style>

@@ -155,6 +155,7 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 | 참여자 사이에 시간 순서로 오가는 메시지 | `SequenceTimeline` |
 | 상태와 상태 사이의 전이 | `StateDiagram` |
 | 구성 요소와 그 묶음(클러스터, 노드, 계층)과 그 사이의 연결 | `BlockDiagram` |
+| 같은 시간축 위에서 여러 경우(정책, 설정)의 단계 순서 비교 | `LaneTimeline` |
 
 - `FlowSteps.astro`: 위에서 아래로 가는 단계(번호가 붙음)와 판단.
   - `branches`가 2개 이상이면 판단(마름모)이 됩니다. 이어지는 가지 하나는 아래 연결선에, 나머지는 오른쪽(좁은 화면은 아래)에 결과(`result`)나 다른 단계로 이동(`goto`, 대상 단계의 `id`)으로 표시합니다. 가지가 하나뿐이면 판단이 아니라 연결선 라벨(이어지는 가지)이나 되돌아가는 화살표(`goto`)입니다. 판단 모양을 직접 정하려면 `kind: "decision"`을, 분기가 있어도 네모 단계로 두려면 `kind: "step"`을 줍니다.
@@ -168,6 +169,7 @@ import LruCacheVisualizer from "@/components/interactive/lru/LruCacheVisualizer"
 - `SequenceTimeline.astro`: 참여자(열)와 시간 순서 메시지(행). 메시지는 `{ from, to, text, reply?, lost?, tone? }`(`from`과 `to`가 같으면 자기 호출, 마지막 열이면 왼쪽으로 돎, `lost: true`는 도달하지 못한 메시지로 화살촉 대신 ×를 그림), 메모는 `{ note, over, tone? }`(`over`는 참여자 1명 또는 `[시작, 끝]`, 기본 `accent`)입니다. `{ frame: "alt" | "opt" | "loop" | "par", sections: [{ label, items }] }`는 조건별 갈래(`alt`), 선택(`opt`), 반복(`loop`), 병렬(`par`) 구간 상자이고 안에는 메시지와 메모만 넣습니다(중첩 불가). 메시지 번호는 구간을 지나도 이어집니다. 열 최소 폭은 빌드 때 글자 수로 정합니다(`sequenceWidth.ts`). 참여자 이름은 단어 단위로, 단어 안에서는 하이픈 뒤에서만 줄바꿈합니다(`kube-apiserver` -> `kube-` / `apiserver`). 메시지와 메모 라벨은 공백과 `/` 뒤에서만 줄바꿈하고 하이픈(`web-a`, `->`)에서는 꺾지 않으며, 번호 배지는 첫 단어와 같은 줄에 둡니다. 열 폭은 6.5~11rem이 기본이고, 줄바꿈되는 라벨 때문에는 8.5rem과 "본문 폭(약 43rem) / 참여자 수" 중 작은 값까지만 넓힙니다. 그보다 긴 라벨은 줄을 더 씁니다. 끊을 수 없는 조각(`blockOwnerDeletion` 같은 긴 식별자)은 잘리지 않도록 "본문 폭 / 참여자 수"까지 열을 넓힐 수 있습니다. 그래서 참여자 7명까지는 데스크톱 본문 폭에서 가로 스크롤 없이 들어갑니다(7명이면 열이 6rem까지 좁아지고, 6.5rem보다 좁은 열에서는 라벨 좌우 여백을 줄임). 자기 호출 라벨은 그 줄에 혼자 있으므로 옆 열 쪽으로 1.6열까지 뻗습니다(보드 끝은 넘지 않음). 끊을 수 없는 이름 조각이 그 폭에 안 들어가면 카드 안에서 가로로 스크롤되고, 더 있는 쪽 가장자리에 페이드가 생깁니다(스크롤 연동 CSS 애니메이션, 미지원 브라우저는 스크롤바만). 375px 화면에서는 참여자 3명 이상이면 대개 카드 안에서 스크롤됩니다. 사용 예: `two-phase-commit.mdx` 2절, `symmetric-cipher-modes-aead.mdx`(alt), `kafka-architecture-fundamentals.mdx`(alt 3갈래), `cluster-dns-ndots-coredns.mdx` 4절(`lost`)
 - `StateDiagram.astro`: 상태마다 카드 하나에 그 상태에서 나가는 전이(대상 상태와 조건)를 나열합니다. `states: [{ id, label?, detail?, tone? }]`, `transitions: [{ from, to, label? }]`이고, `"[*]"`는 `from`이면 시작, `to`면 종료입니다. 사용 예: `raft-consensus.mdx`, `nat-conntrack.mdx`(시작 상태 2개)
 - `BlockDiagram.astro`: 위에서 아래로 쌓는 구조도. `items`에 넣는 항목은 네 가지입니다. 상자 `{ title, tag?, detail?, lines?, tone? }`, 묶음 `{ group, detail?, tone?, items }`(안에 다시 항목을 넣음), 가로 줄 `{ row: [상자나 묶음, ...] }`(좁은 화면에서 줄바꿈), 화살표 `{ link, detail?, dashed?, direction? }`(`down` 기본, `up`, `both`)입니다. 화살표는 바로 위와 바로 아래 항목을 잇기 때문에 두 항목 사이에만 둘 수 있습니다(`link: ""`이면 라벨 없는 화살표). 이웃이 아닌 상자끼리의 연결(같은 줄의 옆 상자, 다른 묶음의 상자)은 상자에 `id`를 주고 `connections={[{ from, to, label?, dashed? }]}`로 적습니다. 선을 긋는 대신 출발 상자에 `→ 대상`, 도착 상자에 `← 출발`을 라벨과 함께 표시합니다. 없는 id, 중복 id, 자기 자신으로의 연결은 빌드 오류입니다. 사용 예: `kafka-architecture-fundamentals.mdx` 3절, `deployment-rolling-update.mdx` 1절, `external-traffic-policy-source-ip.mdx` 1절(`connections`)
+- `LaneTimeline.astro`: 비교할 경우마다 레인(행) 하나를 두고, 모든 레인이 왼쪽에서 오른쪽으로 가는 같은 시간축을 씁니다. `slots`는 시간축을 나눈 같은 폭의 구간 수이고, `lanes: [{ label, detail?, bars: [{ label, start, end, tone?, ongoing? }] }]`에서 막대는 구간 `[start, end)`를 덮습니다(0부터 세고 `end`는 최대 `slots`). 막대는 레인 안에서 한 줄씩 차지하므로 겹쳐도 되고, 다른 레인의 같은 구간과 세로로 맞습니다. 구간 경계에는 옅은 안내선이 있습니다. `ongoing: true`는 시간축 밖까지 계속되는 막대로 끝을 화살촉으로 그립니다. `axis`로 축 이름을 바꿀 수 있습니다(기본 "시간"). 375px에서도 가로 시간축을 유지하고 라벨은 막대 안에서 줄바꿈하므로, 한 구간짜리 막대에는 짧은 라벨을 씁니다. 범위를 벗어나거나 길이가 0인 막대, 빈 레인은 빌드 오류입니다. 사용 예: `ownerreference-finalizer-gc.mdx` 3절(삭제 전파 정책 비교)
 - 공통 props: `label`(캡션이 없을 때 스크린 리더용 이름), `caption`(도표 아래 짧은 설명).
 
 ```mdx
@@ -175,6 +177,7 @@ import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
+import LaneTimeline from "@/components/diagrams/LaneTimeline.astro";
 
 <FlowSteps
   label="probe 판정"
@@ -239,6 +242,24 @@ import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
     },
   ]}
   connections={[{ from: "n2", to: "n1", label: "다른 노드로 전달", dashed: true }]}
+/>
+
+<LaneTimeline
+  label="정책별 삭제 순서"
+  slots={3}
+  lanes={[
+    {
+      label: "Background",
+      bars: [
+        { label: "소유자 제거", start: 0, end: 1, tone: "danger" },
+        { label: "자식 삭제", start: 1, end: 3 },
+      ],
+    },
+    {
+      label: "Orphan",
+      bars: [{ label: "자식은 계속 실행", start: 0, end: 3, ongoing: true }],
+    },
+  ]}
 />
 ```
 
