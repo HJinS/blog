@@ -18,6 +18,7 @@ import FlowSteps from "@/components/diagrams/FlowSteps.astro";
 import SequenceTimeline from "@/components/diagrams/SequenceTimeline.astro";
 import StateDiagram from "@/components/diagrams/StateDiagram.astro";
 import BlockDiagram from "@/components/diagrams/BlockDiagram.astro";
+import LaneTimeline from "@/components/diagrams/LaneTimeline.astro";
 
 ## 개요
 
@@ -153,20 +154,50 @@ kubectl get cm child-wrong-uid -n lab --no-headers
 
 세 정책의 차이는 "누가 먼저 사라지는가"뿐이다.
 
-```
-time ->
-
-Background  [owner removed]
-                  [GC deletes dependents later ... ]   (orphans exist briefly)
-
-Foreground  [owner Terminating: deletionTimestamp]
-            [dependents deleted first ........]
-                                               [owner removed]
-
-Orphan      [strip ownerReference from dependents]
-                                      [owner removed]
-            dependents keep running ----------------------->
-```
+<LaneTimeline
+  label="삭제 전파 정책별로 소유자와 자식이 사라지는 순서"
+  caption="빨간 막대는 소유자가 실제로 사라지는 시점이다."
+  slots={4}
+  lanes={[
+    {
+      label: "Background",
+      detail: "소유자 먼저, 자식은 잠시 고아로 남음",
+      bars: [
+        { label: "소유자 제거", start: 0, end: 1, tone: "danger" },
+        { label: "GC가 나중에 자식 삭제", start: 1, end: 4 },
+      ],
+    },
+    {
+      label: "Foreground",
+      detail: "자식 먼저, 소유자는 Terminating으로 남았다가 마지막에 제거",
+      bars: [
+        {
+          label: "소유자 Terminating (deletionTimestamp)",
+          start: 0,
+          end: 3,
+          tone: "muted",
+        },
+        { label: "자식 먼저 삭제", start: 0, end: 3 },
+        { label: "소유자 제거", start: 3, end: 4, tone: "danger" },
+      ],
+    },
+    {
+      label: "Orphan",
+      detail: "참조만 떼고 소유자 제거, 자식은 계속 실행",
+      bars: [
+        { label: "자식에서 ownerReference 제거", start: 0, end: 2 },
+        { label: "소유자 제거", start: 2, end: 3, tone: "danger" },
+        {
+          label: "자식은 계속 실행",
+          start: 0,
+          end: 4,
+          tone: "accent",
+          ongoing: true,
+        },
+      ],
+    },
+  ]}
+/>
 
 Foreground만 "소유자가 보이지 않으면 자식도 없다"를 보장한다. 테스트 환경 teardown이 끝났는지 기다리거나, 리소스를 재생성하기 전에 완전한 정리를 확인해야 할 때 쓴다.
 
